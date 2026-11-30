@@ -599,17 +599,19 @@ pub(crate) fn parse_capped(read: impl Read, keep: Keep, cap: usize) -> Result<Gc
                     (None, _) => 0.0,
                 };
 
-                // Without a layer marker, one is inferred at each Z rise.
+                let moved = (x - px).abs() > 1e-6 || (y - py).abs() > 1e-6 || (z - pz).abs() > 1e-6;
+                if !moved {
+                    continue;
+                }
+
+                // Without a layer marker, one is inferred at each Z rise. A
+                // move that goes nowhere (a retraction before the first Z,
+                // as in Snapmaker Orca 2.4.2's start G-code) sets no height.
                 if !seen_layer_marker && z > last_z + 0.01 {
                     if last_z > f32::MIN {
                         layer = layer.saturating_add(1);
                     }
                     last_z = z;
-                }
-
-                let moved = (x - px).abs() > 1e-6 || (y - py).abs() > 1e-6 || (z - pz).abs() > 1e-6;
-                if !moved {
-                    continue;
                 }
                 // Raw segment time: length ÷ programmed speed.
                 let dist = ((x - px).powi(2) + (y - py).powi(2) + (z - pz).powi(2)).sqrt();
@@ -1277,6 +1279,17 @@ G1 X100.001 Y100 Z9.87 E2
         for l in 1..=20u16 {
             assert!(d.segs.iter().any(|s| s.layer == l), "layer {l}");
         }
+    }
+
+    /// Snapmaker Orca 2.4.2's start G-code retracts before its first Z move:
+    /// that move sets no height, and the start line stays on layer 0.
+    #[test]
+    fn a_retraction_before_the_first_z_is_no_layer() {
+        let g = "G1 E-2 F1200\nG0 Z5 F10000\nG0 Z5\nG1 Z1.5\nG0 X85 Y1 Z2\nG1 Z0.2\nM83\nG1 X185 E15\nG1 Z1.5\n\
+;LAYER_CHANGE\n;Z:0.25\nG1 X50 Y50\nG1 Z.25\nG1 X60 Y50 E1\n";
+        let d = parse(g.as_bytes()).unwrap();
+        let ext: Vec<(u16, f32)> = d.segs.iter().filter(|s| !s.travel).map(|s| (s.layer, s.a[0])).collect();
+        assert_eq!(ext, vec![(0, 85.0), (1, 50.0)], "the start line on layer 0, the first layer on 1");
     }
 
     /// Parses a real G-code and writes the preview, for visual checking.

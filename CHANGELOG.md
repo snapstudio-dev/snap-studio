@@ -44,6 +44,8 @@ with its packages for macOS, Windows and Linux. What comes next:
     "@U1 0.4 nozzle", with new purge amounts and pressure advance values.
     A filament chosen under its former name in Heads or in the slice sheet
     is found under its new one, instead of falling back to automatic;
+  - the sliced preview counts its layers right with the engine's new start
+    G-code: the start line no longer counts as the first layer;
   - new Snapmaker filament profiles (PLA Starlight, Gradient and Marble,
     Nylon, PETG…).
 
