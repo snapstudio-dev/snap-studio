@@ -24,7 +24,8 @@ function rememberFor(machine) {
 }
 
 function remember(machine, data) {
-  SL.memory[machine] = { ...rememberFor(machine), ...data };
+  // A plate "by height": the file's settings are not the person's choice.
+  SL.memory[machine] = { ...rememberFor(machine), ...(typeof hzMemo === "function" ? hzMemo(data, SL.hzSheet) : data) };
   SL.memory.last = machine;
   localStorage.setItem("snapstudio.slice", JSON.stringify(SL.memory));
 }
@@ -210,14 +211,19 @@ function matchMachine(printer, machines, preferred) {
 }
 
 /* The machine's plates: the choice sets the bed temperature, read from the
-   filament profile for that plate type. */
-function fillBeds(saved) {
+   filament profile for that plate type. The plate set on the chosen
+   printer (Control) comes first, then the one last used; `keep`: the
+   current choice stays (the plates' names read again). Changed here, it
+   is this slice's: the printer's stays. */
+function fillBeds(saved, { keep = false } = {}) {
   const sel = $("s-bed");
   const types = SL.lists?.bed_types || [];
+  const onPrinter = !keep && typeof headsPlate === "function" ? headsPlate(currentPrinter()?.id) : "";
+  const want = types.some((t) => t.value === onPrinter) ? onPrinter : saved;
   sel.innerHTML = types.map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join("");
-  sel.value = types.some((t) => t.value === saved) ? saved : SL.lists?.bed_type || types[0]?.value || "";
+  sel.value = types.some((t) => t.value === want) ? want : SL.lists?.bed_type || types[0]?.value || "";
   // Tiles: one per plate, with the temperature it will give.
-  const tex = { "Textured PEI Plate": "textured", "High Temp Plate": "smooth", "Graphic Effect Plate": "graphic" };
+  const tex = PLATE_TEX;
   $("s-beds").innerHTML = types
     .map(
       (t) => `<button class="sl-bed${t.value === sel.value ? " on" : ""}" data-bed="${esc(t.value)}">
@@ -242,6 +248,7 @@ async function onMachineChange(mem) {
   // or the process list and the remembered adjustments would be the
   // other machine's.
   const seq = (SL.machineSeq = (SL.machineSeq || 0) + 1);
+  SL.hzSheet = null;
   try {
     const lists = await invoke("slice_lists", { machine });
     if (seq !== SL.machineSeq) return;
@@ -260,6 +267,8 @@ async function onMachineChange(mem) {
     if (seq !== SL.machineSeq) return;
     spdLoad(m.speed);
     advLoad(m.adv);
+    // A plate "by height": the file's settings (prepare-heights.js).
+    if (typeof hzSheetApply === "function") await hzSheetApply(seq);
   } catch (e) {
     if (seq === SL.machineSeq) setSliceMessage(String(e), "err");
   }
@@ -386,7 +395,18 @@ function renderModelMap(fromPrinter) {
       </div>`);
     }
   });
-  $("s-map").innerHTML = rows.join("");
+  // "By height": the plan is what the slice follows, every colour of the
+  // model going to the start head; the rows stay, hidden, for the slice.
+  const plan = slHzPlanRows();
+  $("s-map").innerHTML = plan ? `${plan}<div class="hidden">${rows.join("")}</div>` : rows.join("");
+  const title = $("s-map-title");
+  if (plan) {
+    title.removeAttribute("data-i18n");
+    title.textContent = tr("hz.title", { n: PR.hz.changes.length });
+  } else {
+    title.setAttribute("data-i18n", "slice.model_colors");
+    title.textContent = tr("slice.model_colors");
+  }
   slOrphanLine();
   slUsedHeads();
   // Bed temperatures depend on the heads used.
@@ -441,10 +461,12 @@ async function loadDefaults(saved) {
   $("s-layer-val").textContent = h ? `${fmtDec(+h, 2)} mm` : "—";
   setRange("s-infill", v.infill ?? 15, (x) => Math.round(x) + " %");
   setRange("s-walls", v.walls ?? 2, (x) => String(Math.round(x)));
-  $("s-supports").checked = !!v.supports;
+  $("s-supports").checked = !!(SL.supportsNext ?? v.supports);
+  SL.supportsNext = null;
   $("s-brim").checked = !!v.brim;
   slQuality();
   slSummary();
+  if (typeof hzSheetLine === "function") hzSheetLine();
 }
 
 document.querySelector("#smodal .sl-stepper").addEventListener("click", (e) => {
@@ -460,7 +482,36 @@ document.querySelector("#smodal .sl-stepper").addEventListener("click", (e) => {
 /* Heads used by the model (colors → heads), a virtual head giving its two
    physical ones; empty if unknown. */
 function slUsedSet() {
-  return vhPhysical(slMapValues(), headsVirtual(currentPrinter()?.id || ""));
+  const values = slMapValues();
+  // "By height": the plan's heads too, as the slice sends them.
+  if (slHzOn()) for (const h of hzLiveHeads()) values.add(h);
+  return vhPhysical(values, headsVirtual(currentPrinter()?.id || ""));
+}
+const slHzOn = () => typeof hzSheetOn === "function" && hzSheetOn();
+
+/* "By height": the plan, read-only, as Prepare shows it: the start, then
+   each change with its layer and height, its head or a pause. */
+function slHzPlanRows() {
+  if (!slHzOn()) return "";
+  const pid = currentPrinter()?.id || "";
+  const tok = (h) => (vhIs(h) ? slVirtualToken(pid, h) : headToken({ h, slot: SL.slots.find((s) => s.index === h), tag: "span", cls: " ro", on: true }));
+  const row = (label, sub, who) => `<div class="sl-maprow">
+        <span class="sl-map-label"><b>${esc(label)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>
+        <span class="sl-arrow">→</span>
+        <span class="sl-tokens">${who}</span>
+      </div>`;
+  const up = (t) => t.charAt(0).toLocaleUpperCase() + t.slice(1);
+  return [
+    row(tr("hz.start"), "", tok(PR.hz.base ?? 0)),
+    ...PR.hz.changes.map((c) => {
+      // Layers only when the file sets them: otherwise they depend on the
+      // sheet's profile, which can change here; the mm stay right.
+      const layer = PR.hz.layers ? hzSnapZ(c.z).layer : null;
+      const mm = `${hzFmt(c.z)} mm`;
+      const who = c.kind === "pause" ? `<span class="hz-pause" title="${esc(tr("hz.pause.title"))}">${esc(tr("hz.pause"))}</span>` : tok(c.head);
+      return layer ? row(up(tr("hz.layer", { n: layer })), mm, who) : row(mm, "", who);
+    }),
+  ].join("");
 }
 /* The map's head values as they are (virtual ones included). */
 const slMapValues = () => new Set([...document.querySelectorAll("#s-map select")].map((s) => +s.value));
@@ -472,7 +523,12 @@ const slMixes = () => vhUsesVirtual(slMapValues(), headsVirtual(currentPrinter()
 /* Smooth mix applies: a virtual head, the plate's switch on (the default). */
 const slSmooth = () => slMixes() && vhSmoothOn(PR);
 
-const slOrphans = () => [...slMapValues()].filter((h) => vhOrphan(headsVirtual(currentPrinter()?.id || ""), h));
+const slOrphans = () => {
+  const values = slMapValues();
+  // "By height": the plan's heads are the slice's too.
+  if (typeof PR !== "undefined" && PR.assoc === "height" && PR.hz) for (const h of hzLiveHeads()) values.add(h);
+  return [...values].filter((h) => vhOrphan(headsVirtual(currentPrinter()?.id || ""), h));
+};
 function slOrphanLine() {
   const n = slOrphans().length;
   $("s-orphan").classList.toggle("hidden", !n);
@@ -527,6 +583,9 @@ $("smodal").addEventListener("change", (e) => {
   if (e.target.matches("#s-supports, #s-brim")) slSummary();
   // Supports on or off change the heads counted for the plate.
   if (e.target.matches("#s-supports")) pdBedLine();
+  // Switched by hand: kept at once, not only at the next slice, as
+  // Prepare's badge reads it (and its button writes it).
+  if (e.target.matches("#s-supports") && e.isTrusted) slSetSupports(e.target.checked);
 });
 
 function setRange(id, value, fmt) {
@@ -535,6 +594,29 @@ function setRange(id, value, fmt) {
   el.dataset.fmt = "1";
   $(id + "-val").textContent = fmt(+el.value);
   el.oninput = () => ($(id + "-val").textContent = fmt(+el.value));
+}
+
+/* Supports on or off for the next slices, as if switched by hand: on the
+   sheet, and kept with the machine's adjustments (or, before any, for the
+   sheet's next loading). Prepare's hint follows. */
+function slSetSupports(on) {
+  $("s-supports").checked = on;
+  slTouch("s-supports");
+  // An open sheet updates its summary; a closed one reloads from memory.
+  if (!$("smodal").classList.contains("hidden")) $("s-supports").dispatchEvent(new Event("change", { bubbles: true }));
+  const machine = $("s-machine").value || SL.memory.last;
+  if (machine) {
+    const m = rememberFor(machine);
+    remember(machine, { simple: { ...(m.simple || {}), supports: on } });
+  } else SL.supportsNext = on;
+  if (typeof prHintRefresh === "function") prHintRefresh();
+}
+
+/* Whether the next slice has supports: the machine's remembered
+   adjustments; off before any (the profiles' default). */
+function slSupportsNext() {
+  const m = SL.memory.last ? rememberFor(SL.memory.last) : {};
+  return !!(m.simple?.supports ?? SL.supportsNext);
 }
 
 function currentSimple() {
@@ -597,11 +679,30 @@ async function startSlice() {
   for (const m of maps) for (let i = 0; i < m.length; i++) if (m[i] == null) m[i] = 0;
   // Virtual heads: after the physical ones (head n + k), their mixes sent.
   const pid = currentPrinter()?.id || "";
-  const eng = vhEngine(new Set(maps.flat()), headsVirtual(pid), filaments.length);
+  // "By height" mode: the plate's plan (prepare-heights.js), its heads used too.
+  const byHeight = typeof PR !== "undefined" && PR.assoc === "height" && PR.hz;
+  const hzHeadsUsed = byHeight ? hzLiveHeads() : [];
+  const used = new Set([...maps.flat(), ...hzHeadsUsed]);
+  const eng = vhEngine(used, headsVirtual(pid), filaments.length);
   const virtual_heads = eng.heads.map((v) => ({ a: v.a, b: v.b, pct: v.pct, color: headsVirtualColor(pid, v) || null }));
   const groupOf = (i) => SL.groups.findIndex((g) => g.items.includes(i));
-  const scene = SL.source.items.map(({ id, colors, heads, ...it }, i) => ({ ...it, extruder_map: (maps[groupOf(i)] || []).map(eng.index) }));
-  const heads = [...vhPhysical(new Set(maps.flat()), headsVirtual(pid))];
+  const scene = SL.source.items.map(({ id, colors, heads, base, hc, hcl, ...it }, i) => ({ ...it, extruder_map: (maps[groupOf(i)] || []).map(eng.index) }));
+  // Colour changes at a height (HueForge): the plate's single head
+  // switched from each height up, by the engine.
+  const plate = { pillars: prPillarsRequest().length > 0, byObject: String(prTowerSetting("print_sequence") || "") === "by object", top: byHeight ? hzTop() : 0 };
+  let heights = byHeight
+    ? hzRequest(PR.hz, SL.source.items.map((it) => ({ base: it.base, scale: it.scale })), plate)
+    : hcRequest(SL.source.items.map((it, i) => ({ base: it.base, hc: it.hc, hcl: it.hcl, scale: it.scale, map: scene[i].extruder_map })), plate);
+  // The plan's heads as the engine numbers them (virtual heads after the
+  // physical ones). The layers an imported plan was placed on go with it:
+  // the sheet starts on them (hzSheetApply), a profile changed there since
+  // would change colour elsewhere, the engine says so.
+  if (byHeight && heights.changes) heights = { changes: heights.changes.map((c) => ({ ...c, head: eng.index(c.head) })), layers: heights.layers || null };
+  if (heights.error) {
+    setSliceMessage(tr(`slice.heights.${heights.error}`), "err");
+    return;
+  }
+  const heads = [...vhPhysical(used, headsVirtual(pid))];
   const empty = heads.filter((h) => SL.slots.find((s) => s.index === h && !s.present));
   if (empty.length) {
     setSliceMessage(tr("slice.head_empty", { heads: empty.map((h) => "T" + h).join(", ") }), "err");
@@ -622,7 +723,13 @@ async function startSlice() {
   await ADV.ready?.catch(() => {});
   const simple = currentSimple();
   const bed = $("s-bed").value;
+  // The plate against the materials of the heads used (plate.js): a
+  // warning can stop here, the glue tip is shown.
+  const ftypeOf = spFtypeOf(currentPrinter()?.id || "");
+  const families = heads.map((h) => spMaterialFamily(ftypeOf(filaments[h]) || spMaterialFromName(filaments[h])));
+  if (!(await plateAsk({ plate: bed, families, pid: currentPrinter()?.id }))) return;
   remember(machine, { process, filaments, simple, bed, adv: SL.adv || {}, speed: SL.speed });
+  if (typeof prHintRefresh === "function") prHintRefresh();
   const printer = currentPrinter();
   rememberPrinter(printer?.id || "");
   if (printer) {
@@ -644,10 +751,11 @@ async function startSlice() {
         source: "", scene, name: SL.source.name, machine, process, filaments, simple, colors, virtual_heads,
         // One tower per material: the pillars, generated at every slice.
         pillars: prPillarsRequest(),
+        ...(heights.changes.length ? { height_changes: heights.changes, height_layers: heights.layers || undefined } : {}),
         // Each layer of a virtual head split between its two heads: sent
         // with virtual heads only (otherwise the request is unchanged).
         ...(virtual_heads.length && vhSmoothOn(PR) ? { smooth_mix: true } : {}),
-        overrides: { ...advOverrides(), ...spdOverrides(), ...prTowerOverrides(), ...(bed ? { curr_bed_type: bed } : {}) },
+        overrides: { ...advOverrides(), ...spdOverrides(), ...prTowerOverrides(), ...(typeof hzOverrides === "function" ? hzOverrides() : {}), ...(bed ? { curr_bed_type: bed } : {}) },
       },
     });
     const bedLabel = $("s-bed").selectedOptions[0]?.textContent || "";
@@ -748,6 +856,9 @@ function showPreview(job, p) {
     onSend: openSend,
     onSave: savePreview,
     onEdit: () => editInPrepare(),
+    // The engine's warning that objects need supports, and its quick fix.
+    warnings: p.warnings || [],
+    onSupports: sliceWithSupports,
     // Closing the preview deletes it: what was saved stays.
     onClose: () => {
       if (SL.preview) invoke("slice_discard", { id: SL.preview.job }).catch(() => {});
@@ -763,7 +874,18 @@ function editInPrepare(printerId) {
   closeViewer();
   switchView("prepare");
   if (printerId) rememberPrinter(printerId);
-  openSlice({ replaces });
+  SL.opening = openSlice({ replaces });
+}
+
+/* The engine said objects need supports: back to this plate's Slice
+   sheet, supports on, and slice again. */
+async function sliceWithSupports() {
+  editInPrepare();
+  await SL.opening;
+  // The sheet did not open (an empty plate), or it asks for the engine.
+  if ($("smodal").classList.contains("hidden") || engNeeded()) return;
+  slSetSupports(true);
+  startSlice();
 }
 
 async function savePreview() {
@@ -921,17 +1043,19 @@ function setSendBusy(busy) {
   renderSendPrinters();
 }
 
+/* Returns how it ended, for Snappy (snappy.js): { sent, job }, { cancelled }
+   or { error }. */
 async function sendPrint(queue = SL.sendMode === "queue") {
   if (SL.remote) return sendRemote(queue);
   const pv = SL.preview, p = sendPrinter();
-  if (!pv || !p || (!queue && $("snd-go").disabled)) return;
+  if (!pv || !p || (!queue && $("snd-go").disabled)) return { error: "not ready to send" };
   const r = SL.request || {};
   const tools = pv.stats.tools?.length ? pv.stats.tools : [0];
   // Spools checked when the print starts now; a queued job is checked when
   // it starts from the queue.
   let map = [];
   if (!queue) {
-    if (SL.checking) return;
+    if (SL.checking) return { error: "a check is already running" };
     SL.checking = true;
     // The plate is still the one in Prepare: it can be sliced again there.
     const print = { thumb: thumbSrc(pv.gcode, 240, 0), name: pv.source.name, printer: p.name || p.host };
@@ -940,15 +1064,15 @@ async function sendPrint(queue = SL.sendMode === "queue") {
       ok = await spCheckBeforeStart(p, { tools, profile: r, stats: pv.stats, canEdit: true, print });
     } catch (e) {
       setSendMessage(String(e.message || e), "err");
-      return;
+      return { error: String(e.message || e) };
     } finally {
       SL.checking = false;
     }
-    if (!ok) return;
+    if (!ok) return { cancelled: true };
     if (ok.edit) {
       closeSheet($("sendmodal"));
       editInPrepare(p.id);
-      return;
+      return { cancelled: true };
     }
     map = ok.map;
   }
@@ -999,10 +1123,12 @@ async function sendPrint(queue = SL.sendMode === "queue") {
       toast(tr("send.queued", { name: p.name }) + (pos ? ` (${tr("prints.position", { n: pos })})` : ""));
       pjShow("job:" + id);
     }
+    return { sent: true, job: id };
   } catch (e) {
     setSendBusy(false);
     setSendProgress(null);
     setSendMessage(String(e), "err");
+    return { error: String(e) };
   }
 }
 
@@ -1024,6 +1150,8 @@ async function sendRemote(queue) {
     SL.checking = true;
     let ok;
     try {
+      // The plate it was sliced for, from the end of the file (read once).
+      if (stats.bed_type === undefined) stats.bed_type = await invoke("pf_plate", { printerId: src.id, path: file.path, modified: file.modified || 0 }).catch(() => null);
       ok = await spCheckBeforeStart(p, { tools: stats.tools, profile: {}, stats, canEdit: false, print: { thumb, name: pflName(file.path), printer: p.name || p.host } });
     } catch (e) {
       setSendMessage(String(e.message || e), "err");
@@ -1101,7 +1229,7 @@ window.addEventListener("langchange", () => {
     invoke("slice_lists", { machine: $("s-machine").value })
       .then((l) => {
         SL.lists.bed_types = l.bed_types;
-        fillBeds($("s-bed").value);
+        fillBeds($("s-bed").value, { keep: true });
         pdBedLine();
       })
       .catch(() => {});
@@ -1112,11 +1240,13 @@ window.addEventListener("langchange", () => {
 $("s-printer").addEventListener("change", onPrinterChange);
 $("s-machine").addEventListener("change", () => onMachineChange(null));
 // Changing profile (height, style) applies its values, except for the
-// adjustments the user already touched in this sheet.
-$("s-process").addEventListener("change", () => {
+// adjustments the user already touched in this sheet. Snappy waits for it
+// (snappy.js) before changing anything else.
+function slProcessChanged() {
   const cur = currentSimple();
-  loadDefaults(Object.fromEntries([...(SL.touched || [])].map((k) => [k, cur[k]]))).then(advRefreshDefaults);
-});
+  return loadDefaults(Object.fromEntries([...(SL.touched || [])].map((k) => [k, cur[k]]))).then(advRefreshDefaults);
+}
+$("s-process").addEventListener("change", slProcessChanged);
 $("s-go").addEventListener("click", startSlice);
 $("s-cancel").addEventListener("click", () => closeSheet($("smodal")));
 $("s-stop").addEventListener("click", () => {

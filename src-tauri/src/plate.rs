@@ -339,12 +339,14 @@ pub fn write_scene(scene: &[SceneItem], pillars: &[Pillar], bed: (f32, f32), dst
 /// parts, never the pillars. Its prime tower, if shown, and smooth mix, for
 /// a plate with a virtual head (`Some(on)`), in the project's settings as
 /// Orca keeps them; Snap Studio's own tower data (the kind of tower, the
-/// pillars' places) beside it, which Orca ignores.
+/// pillars' places) beside it, which Orca ignores. Its colour changes at a
+/// height, where Orca keeps them (`heights`).
 pub fn save_scene(
     scene: &[SceneItem],
     tower: Option<TowerPlace>,
     smooth_mix: Option<bool>,
     snap: Option<&serde_json::Value>,
+    heights: Option<&crate::heights::Saved>,
     dst: &Path,
 ) -> Result<()> {
     write_items(scene, &[], None, dst)?;
@@ -354,11 +356,27 @@ pub fn save_scene(
             settings[k] = serde_json::Value::String(if on { "1" } else { "0" }.into());
         }
     }
+    // The layers a plate "by height" placed its changes on: Orca slices
+    // with them, and the file says them when opened again.
+    if let Some(h) = heights.filter(|h| !h.changes.is_empty()) {
+        for (k, v) in [("layer_height", h.layer_height), ("initial_layer_print_height", h.first_layer)] {
+            if let Some(v) = v.filter(|v| v.is_finite() && *v > 0.0) {
+                settings[k] = serde_json::Value::String(format!("{}", (v * 1000.0).round() / 1000.0));
+            }
+        }
+    }
     if settings.as_object().is_some_and(|m| !m.is_empty()) {
         crate::write3mf::append_entry(dst, PROJECT_SETTINGS, &serde_json::to_vec_pretty(&settings)?)?;
     }
     if let Some(v) = snap {
         crate::write3mf::append_entry(dst, SNAP_TOWER, &serde_json::to_vec_pretty(v)?)?;
+    }
+    if let Some(h) = heights.filter(|h| !h.changes.is_empty()) {
+        let xml = crate::heights::write_xml(&h.changes, &h.colors);
+        crate::write3mf::append_entry(dst, crate::heights::XML_ENTRY, xml.as_bytes())?;
+        if let Some(plan) = &h.plan {
+            crate::write3mf::append_entry(dst, crate::heights::PLAN_ENTRY, &serde_json::to_vec_pretty(plan)?)?;
+        }
     }
     Ok(())
 }
@@ -672,6 +690,42 @@ pub fn orient(it: &OrientItem, threshold_deg: f64) -> Result<[[f64; 3]; 3]> {
     Ok(crate::orient::rotation_between(up, [0.0, 0.0, 1.0]))
 }
 
+/// Object whose need for supports is guessed: as it sits on the plate
+/// (its position on the bed changes nothing).
+#[derive(Deserialize, Clone, Debug)]
+pub struct HintItem {
+    pub path: String,
+    pub item: usize,
+    #[serde(default)]
+    pub piece: Option<usize>,
+    #[serde(default)]
+    pub rot: [f32; 3],
+    #[serde(default = "unit_scale")]
+    pub scale: [f32; 3],
+}
+
+/// Triangles read for the supports hint: the whole mesh up to there,
+/// simplified beyond (the welding of millions of vertices costs the most).
+const HINT_BUDGET: usize = 3_000_000;
+
+/// Does the object probably need supports, placed as it is
+/// (`support_hint.rs`)?
+pub fn support_hint(it: &HintItem, threshold_deg: f64) -> Result<crate::support_hint::Hint> {
+    let (mut m, _) = load(Path::new(&it.path), it.item, it.piece, HINT_BUDGET)?;
+    let placed = SceneItem {
+        path: String::new(),
+        item: it.item,
+        name: String::new(),
+        pos: [0.0, 0.0],
+        rot: it.rot,
+        scale: it.scale,
+        extruder_map: Vec::new(),
+        piece: it.piece,
+    };
+    place(&mut m.tris, &placed);
+    Ok(crate::support_hint::analyse(&m.tris, threshold_deg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,15 +978,15 @@ mod tests {
         let out = tmp.join("saved.3mf");
         let place = TowerPlace { on: true, x: 15.0, y: 220.0, rot: 0.0 };
         let snap = serde_json::json!({ "kind": "material", "row": { "rot": 90 }, "groups": { "PLA": { "split": true } }, "pillars": { "PLA/T0": { "x": 20, "y": 30, "moved": false } } });
-        save_scene(std::slice::from_ref(&item), Some(place), None, Some(&snap), &out).unwrap();
+        save_scene(std::slice::from_ref(&item), Some(place), None, Some(&snap), None, &out).unwrap();
         assert_eq!(items(&out).unwrap().len(), 1, "no pillar in the project");
         assert_eq!(tower_of(&out), Some(FileTower { place: Some(place), ours: true, snap: Some(snap.clone()), smooth_mix: None }));
         // The data alone (the switch off): still read.
-        save_scene(std::slice::from_ref(&item), None, None, Some(&snap), &out).unwrap();
+        save_scene(std::slice::from_ref(&item), None, None, Some(&snap), None, &out).unwrap();
         assert_eq!(tower_of(&out), Some(FileTower { place: None, ours: true, snap: Some(snap.clone()), smooth_mix: None }));
         // Another application's file: its tower, never our data.
         let foreign = tmp.join("orca.3mf");
-        save_scene(std::slice::from_ref(&item), Some(place), None, Some(&snap), &out).unwrap();
+        save_scene(std::slice::from_ref(&item), Some(place), None, Some(&snap), None, &out).unwrap();
         {
             let mut zin = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
             let mut zout = zip::ZipWriter::new(std::fs::File::create(&foreign).unwrap());
@@ -952,7 +1006,7 @@ mod tests {
         assert_eq!(tower_of(&foreign), Some(FileTower { place: Some(place), ours: false, snap: None, smooth_mix: None }));
         // Smooth mix, for a plate with a virtual head: Orca's keys in the
         // project's settings, on or off, read back from our files only.
-        save_scene(std::slice::from_ref(&item), Some(place), Some(true), None, &out).unwrap();
+        save_scene(std::slice::from_ref(&item), Some(place), Some(true), None, None, &out).unwrap();
         let mut zip = crate::model3mf::open(&out).unwrap();
         let cfg: serde_json::Value = serde_json::from_slice(&crate::model3mf::read_entry(&mut zip, PROJECT_SETTINGS).unwrap()).unwrap();
         for k in crate::slice::SMOOTH_MIX_OVERRIDES {
@@ -960,9 +1014,9 @@ mod tests {
         }
         assert_eq!(cfg["wipe_tower_x"], serde_json::json!(["15.000"]), "next to the tower's");
         assert_eq!(tower_of(&out).unwrap().smooth_mix, Some(true));
-        save_scene(std::slice::from_ref(&item), None, Some(false), None, &out).unwrap();
+        save_scene(std::slice::from_ref(&item), None, Some(false), None, None, &out).unwrap();
         assert_eq!(tower_of(&out), Some(FileTower { place: None, ours: true, snap: None, smooth_mix: Some(false) }));
-        save_scene(std::slice::from_ref(&item), None, None, None, &out).unwrap();
+        save_scene(std::slice::from_ref(&item), None, None, None, None, &out).unwrap();
         assert_eq!(tower_of(&out), None, "no virtual head: nothing saved");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1023,13 +1077,13 @@ mod tests {
         };
         let out = tmp.join("saved.3mf");
         let place = TowerPlace { on: true, x: 12.5, y: 210.25, rot: 90.0 };
-        save_scene(std::slice::from_ref(&item), Some(place), None, None, &out).unwrap();
+        save_scene(std::slice::from_ref(&item), Some(place), None, None, None, &out).unwrap();
         assert_eq!(tower_of(&out), Some(FileTower { place: Some(place), ours: true, snap: None, smooth_mix: None }));
         assert_eq!(items(&out).unwrap().len(), 1, "the objects still read");
         let mut zip = crate::model3mf::open(&out).unwrap();
         let cfg: serde_json::Value = serde_json::from_slice(&crate::model3mf::read_entry(&mut zip, PROJECT_SETTINGS).unwrap()).unwrap();
         assert_eq!(cfg["wipe_tower_x"], serde_json::json!(["12.500"]), "one per plate, as Orca");
-        save_scene(&[item], None, None, None, &out).unwrap();
+        save_scene(&[item], None, None, None, None, &out).unwrap();
         assert_eq!(tower_of(&out), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1156,6 +1210,48 @@ mod tests {
         assert_eq!((a.tris.len(), b.tris.len()), (12, 12));
         assert!(a.paint.is_empty());
         assert_eq!(b.extruders, vec![2; 12], "color 2 → T1, written 2");
+    }
+
+    /// A plate "by height" saved: the changes for Orca, the layers in the
+    /// project's settings, Snap Studio's own plan beside them, all read back.
+    #[test]
+    fn saved_plate_keeps_its_height_plan() {
+        let tmp = std::env::temp_dir().join("snapstudio-plate-heights");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("one.3mf");
+        crate::write3mf::write_scene(
+            &src,
+            &[crate::write3mf::SceneObject { name: "a".into(), tris: cube(0., 10.), transform: Mat::IDENTITY, extruder: None }],
+        )
+        .unwrap();
+        let item = SceneItem {
+            path: src.to_string_lossy().to_string(),
+            item: 0,
+            name: "a".into(),
+            pos: [100.0, 100.0],
+            rot: [0.0; 3],
+            scale: unit_scale(),
+            extruder_map: vec![],
+            piece: None,
+        };
+        use crate::heights::{ChangeKind, FileChange, Saved};
+        let plan = serde_json::json!({ "base": 1, "changes": [{ "z": 0.48, "head": 2, "kind": "auto" }], "src": null });
+        let saved = Saved {
+            changes: vec![FileChange { z: 0.48, extruder: 3, kind: ChangeKind::Auto, color: None }],
+            colors: vec![None, Some("#ff0000".into()), Some("#00ff00".into())],
+            plan: Some(plan.clone()),
+            layer_height: Some(0.08),
+            first_layer: Some(0.16),
+        };
+        let out = tmp.join("saved.3mf");
+        save_scene(std::slice::from_ref(&item), None, None, None, Some(&saved), &out).unwrap();
+        let back = crate::heights::of_file(&out);
+        assert_eq!(back.changes, saved.changes);
+        assert_eq!(back.layer_height, Some(0.08));
+        assert_eq!(back.first_layer, Some(0.16));
+        assert_eq!(back.plan, Some(plan));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

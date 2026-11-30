@@ -1,13 +1,16 @@
 mod access;
+mod analytics;
 mod auth;
 mod bedmesh;
 mod chat;
+mod claude_pty;
 mod control;
 mod discover;
 mod engine;
 mod favorites;
 mod gcode;
 mod gcode_thumbs;
+mod heights;
 mod i18n;
 mod ia;
 mod ia_attach;
@@ -25,14 +28,23 @@ mod plate;
 mod presets;
 mod printer_files;
 mod printers;
+mod privacy;
 mod pty;
 mod render;
 mod scan;
 mod setup;
 mod share;
+// Simulated printers: development builds only (docs/DEVELOPMENT.md).
+#[cfg(feature = "sim")]
+pub mod sim;
 mod slice;
 mod slicers;
+mod snappy;
+mod snappy_eyes;
+mod snappy_mcp;
+mod snappy_tools;
 mod stl;
+mod support_hint;
 mod thumbs;
 mod titlebar;
 mod update;
@@ -89,6 +101,9 @@ pub struct MetaDto {
     plates: usize,
     printer: Option<String>,
     has_embedded_thumb: bool,
+    /// STL only: the mesh's size in file units, for a unit hint (an STL has
+    /// no unit; millimeters are expected).
+    size_mm: Option<[f32; 3]>,
 }
 
 #[derive(Serialize)]
@@ -168,10 +183,17 @@ fn meta_of(path: &str) -> MetaDto {
         plates: 0,
         printer: None,
         has_embedded_thumb: false,
+        size_mm: None,
     };
+    if scan::kind_of(Path::new(path)) == Some("stl") {
+        // Triangles only: no name, settings or plates.
+        dto.plates = 1;
+        dto.size_mm = stl::size(Path::new(path)).ok();
+        return dto;
+    }
     if scan::kind_of(Path::new(path)) == Some("gcode") {
         if let Ok(f) = std::fs::File::open(path) {
-            if let Ok(g) = gcode::parse(f) {
+            if let Ok(g) = gcode::parse_with(f, gcode::Keep::None) {
                 dto.title = None;
                 dto.application = g.meta.generator.or(g.meta.profile);
                 dto.printer = g.meta.printer;
@@ -243,6 +265,10 @@ async fn read_metas(paths: Vec<String>) -> Vec<MetaDto> {
 /// On-demand geometry analysis: real bounding box and triangle count.
 #[tauri::command]
 async fn analyze(path: String) -> Result<AnalyzeDto, String> {
+    if scan::kind_of(Path::new(&path)) == Some("stl") {
+        let m = stl::read(Path::new(&path)).map_err(ui_err)?;
+        return Ok(AnalyzeDto { size_mm: m.size(), triangles: m.tris.len(), approximated: false });
+    }
     let mut zip = model3mf::open(Path::new(&path)).map_err(ui_err)?;
     let m = mesh::load_mesh(&mut zip, 2_500_000).map_err(ui_err)?;
     Ok(AnalyzeDto { size_mm: m.size(), triangles: m.tris.len(), approximated: m.truncated })
@@ -285,7 +311,23 @@ fn lib_nav(app: tauri::AppHandle, what: String) -> Result<(), String> {
 /// shown. Async: a web view is created off the main thread (see lib_open).
 #[tauri::command]
 async fn cam_view_set(app: tauri::AppHandle, rect: Option<library::Rect>, setup: String) {
-    library::set_cam(&app, rect, setup);
+    library::CAM.set(&app, rect, setup);
+}
+
+/// Snappy's conversation over a site (library.rs): where the card is, or
+/// None, and the page's settings (language, the context its messages
+/// carry).
+#[tauri::command]
+async fn snappy_view_set(app: tauri::AppHandle, rect: Option<library::Rect>, setup: String) {
+    library::SNAPPY.set(&app, rect, setup);
+}
+
+/// The buttons of Snappy's view over a site (close, widen, sign in):
+/// passed on to the interface, which owns the card.
+#[tauri::command]
+fn snappy_view_action(app: tauri::AppHandle, action: serde_json::Value) {
+    use tauri::Emitter;
+    let _ = app.emit("snappy-view-action", action);
 }
 
 /// The camera view's buttons (open the printer, unpin, close): passed on
@@ -485,6 +527,28 @@ async fn plate_orient(items: Vec<plate::OrientItem>, process: Option<String>) ->
     .map_err(ui_err)
 }
 
+/// Whether each object probably needs supports, as placed
+/// (`support_hint.rs`), with the overhang angle used: the advanced
+/// settings' `threshold` if given, the print profile's otherwise.
+#[tauri::command]
+async fn plate_support_hint(
+    items: Vec<plate::HintItem>,
+    process: Option<String>,
+    threshold: Option<f64>,
+) -> Result<support_hint::Report, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let threshold = threshold.filter(|a| *a > 0.0 && *a < 90.0).unwrap_or_else(|| slice::support_threshold(process.as_deref()));
+        // An object that cannot be read gets no hint; the others still do.
+        let items = items
+            .iter()
+            .map(|it| plate::support_hint(it, threshold).map_err(|e| eprintln!("[support hint] {}: {e:#}", it.path)).ok())
+            .collect();
+        support_hint::Report { threshold, items }
+    })
+    .await
+    .map_err(ui_err)
+}
+
 /// Saves the plate as 3MF.
 #[tauri::command]
 async fn plate_save(
@@ -492,12 +556,22 @@ async fn plate_save(
     tower: Option<plate::TowerPlace>,
     smooth_mix: Option<bool>,
     snap: Option<serde_json::Value>,
+    heights: Option<heights::Saved>,
     path: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || plate::save_scene(&scene, tower, smooth_mix, snap.as_ref(), Path::new(&path)))
-        .await
-        .map_err(ui_err)?
-        .map_err(ui_err)
+    tauri::async_runtime::spawn_blocking(move || {
+        plate::save_scene(&scene, tower, smooth_mix, snap.as_ref(), heights.as_ref(), Path::new(&path))
+    })
+    .await
+    .map_err(ui_err)?
+    .map_err(ui_err)
+}
+
+/// The colour changes at a height a 3MF keeps (its first plate's), with
+/// the layers they were made for.
+#[tauri::command]
+async fn plate_heights(path: String) -> Result<heights::FileHeights, String> {
+    tauri::async_runtime::spawn_blocking(move || heights::of_file(Path::new(&path))).await.map_err(ui_err)
 }
 
 /// A virtual head's preview color: `a` and `b` (`#rrggbb`) mixed at each
@@ -679,6 +753,13 @@ async fn pf_overview(printer_id: String) -> Result<printer_files::Overview, Stri
 async fn pf_tools(printer_id: String, path: String, modified: f64) -> Result<Vec<u8>, String> {
     let p = printer_by_id(&printer_id)?;
     printer_files::tools(&p.host, p.port, &path, modified).await.map_err(ui_err)
+}
+
+/// The build plate a print file on a printer was sliced for, if it says.
+#[tauri::command]
+async fn pf_plate(printer_id: String, path: String, modified: f64) -> Result<Option<String>, String> {
+    let p = printer_by_id(&printer_id)?;
+    printer_files::plate(&p.host, p.port, &path, modified).await.map_err(ui_err)
 }
 
 /// A printer's timelapse videos, for the Prints record.
@@ -1338,6 +1419,8 @@ async fn bed_mesh_stop(printer_id: String) -> Result<(), String> {
 #[tauri::command]
 fn app_notify(app: tauri::AppHandle, title: String, body: String) {
     use tauri_plugin_notification::NotificationExt;
+    #[cfg(feature = "sim")]
+    let title = sim::tag(&title);
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
@@ -1441,7 +1524,9 @@ fn handle_gcode(uri: &str) -> Response<Vec<u8>> {
         Ok(f) => f,
         Err(e) => return fail(404, &ui_err(e)),
     };
-    match gcode::parse(file) {
+    // The travel moves only when the viewer shows them (`t=1`).
+    let keep = if query_param(uri, "t").as_deref() == Some("1") { gcode::Keep::Travel } else { gcode::Keep::Extrusions };
+    match gcode::parse_with(file, keep) {
         Ok(d) => Response::builder()
             .status(200)
             .header("Content-Type", "application/octet-stream")
@@ -1523,10 +1608,31 @@ fn ia_chat_answer(id: String, request_id: String, allow: bool, always: bool, inp
     chat::answer(&id, &request_id, allow, always, input).map_err(ui_err)
 }
 
-/// Claude model of the conversation; none: the account's default.
+/// Claude model of the conversation; none: the account's default. An idle
+/// Claude closes to resume with it: off the main thread.
 #[tauri::command]
-fn ia_chat_model(id: String, model: Option<String>) -> Result<(), String> {
-    chat::set_model(&id, model.as_deref()).map_err(ui_err)
+async fn ia_chat_model(id: String, model: Option<String>) -> Result<(), String> {
+    off_main(move || chat::set_model(&id, model.as_deref()).map_err(ui_err)).await
+}
+
+/// What the conversation's terminal showed so far (base64), for its
+/// Terminal tab; the rest arrives as `ia-screen` events.
+#[tauri::command]
+fn ia_term_screen(id: String) -> String {
+    chat::screen(&id)
+}
+
+/// The conversation's Terminal tab shown or left: its terminal's bytes come
+/// as `ia-screen` events only while it is shown.
+#[tauri::command]
+fn ia_term_view(id: String, on: bool) {
+    chat::set_viewed(&id, on);
+}
+
+/// The Terminal tab's size, for the conversation's terminal.
+#[tauri::command]
+fn ia_term_resize(id: String, cols: u16, rows: u16) -> Result<(), String> {
+    chat::resize(&id, cols, rows).map_err(ui_err)
 }
 
 /// True while Claude runs for this conversation in chat mode.
@@ -1538,6 +1644,129 @@ fn ia_chat_running(id: String) -> bool {
 #[tauri::command]
 async fn ia_chat_close(id: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || chat::close(&id)).await;
+}
+
+// ---------------------------------------------------------------- Snappy
+
+/// Snappy's conversation so far.
+#[tauri::command]
+fn snappy_history() -> Vec<serde_json::Value> {
+    snappy::history()
+}
+
+/// Sends a message to Snappy with the app's current context (view,
+/// printer, Prepare); starts its Claude when needed.
+#[tauri::command]
+async fn snappy_send(text: String, context: serde_json::Value, images: Option<Vec<chat::Attachment>>) -> Result<(), String> {
+    off_main(move || snappy::send(&text, &context, &images.unwrap_or_default()).map_err(ui_err)).await
+}
+
+/// An image attached to a message to Snappy, for its card (a data URL).
+#[tauri::command]
+fn snappy_attachment(name: String) -> Result<String, String> {
+    snappy_eyes::attachment_url(&name).map_err(ui_err)
+}
+
+/// Snappy's memory as saved (Settings › AI › Snappy).
+#[tauri::command]
+fn snappy_memory() -> String {
+    snappy::memory_raw()
+}
+
+/// Saves Snappy's memory as edited by the user (filtered, within its limits).
+#[tauri::command]
+fn snappy_memory_set(content: String) -> Result<(), String> {
+    snappy::set_memory(&content).map_err(ui_err)
+}
+
+/// Forgets everything Snappy remembers.
+#[tauri::command]
+fn snappy_memory_clear() -> Result<(), String> {
+    snappy::clear_memory().map_err(ui_err)
+}
+
+#[tauri::command]
+fn snappy_stop() -> Result<(), String> {
+    snappy::stop().map_err(ui_err)
+}
+
+/// True while Snappy answers.
+#[tauri::command]
+fn snappy_busy() -> bool {
+    snappy::is_busy()
+}
+
+/// Whether Snappy is on (Settings › AI).
+#[tauri::command]
+fn snappy_enabled() -> bool {
+    snappy::enabled()
+}
+
+/// Switches Snappy on or off; off, its Claude stops: off the main thread.
+#[tauri::command]
+async fn snappy_set_enabled(on: bool) -> Result<(), String> {
+    off_main(move || {
+        snappy::set_enabled(on);
+        Ok(())
+    })
+    .await
+}
+
+/// Snappy's model (Settings › AI); none: the account's default.
+#[tauri::command]
+fn snappy_model() -> Option<String> {
+    snappy::model()
+}
+
+/// Sets Snappy's model; an idle Snappy closes to resume with it: off the
+/// main thread.
+#[tauri::command]
+async fn snappy_set_model(model: Option<String>) -> Result<(), String> {
+    off_main(move || snappy::set_model(model.as_deref().filter(|m| !m.is_empty())).map_err(ui_err)).await
+}
+
+/// How full Snappy's conversation is (Settings › AI).
+#[tauri::command]
+fn snappy_usage() -> snappy::Usage {
+    snappy::usage()
+}
+
+/// A new conversation: the current one is deleted, the memory stays.
+#[tauri::command]
+async fn snappy_reset() -> Result<(), String> {
+    off_main(|| snappy::reset().map_err(ui_err)).await
+}
+
+/// The drawer opened or closed: closed, what waits for approval is refused.
+#[tauri::command]
+fn snappy_drawer(open: bool) {
+    snappy_tools::set_drawer(open);
+}
+
+/// What waits for the user now (cards and questions), for a card drawn
+/// again.
+#[tauri::command]
+fn snappy_waiting() -> Vec<serde_json::Value> {
+    snappy_tools::waiting_shown()
+}
+
+/// The user's answer to an approval card.
+#[tauri::command]
+fn snappy_approve(id: String, yes: bool) {
+    snappy_tools::answer(&id, yes);
+}
+
+/// The user's answer to Snappy's question (None: skipped).
+#[tauri::command]
+fn snappy_reply(id: String, answer: Option<String>) {
+    snappy_tools::reply(&id, answer);
+}
+
+/// The UI's answer to a question from a tool (Prepare's state, the Files
+/// view).
+#[tauri::command]
+fn snappy_ui_reply(id: String, result: serde_json::Value) {
+    snappy_tools::ui_reply(&id, result);
 }
 
 // ---------------------------------------------------------------- Claude sign-in
@@ -1747,6 +1976,9 @@ fn handle_mesh(uri: &str) -> Response<Vec<u8>> {
     // STL and 3MF go through the same protocol (older AI conversations kept
     // STL versions); the extension decides.
     let is_stl = Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    // Never kept by the webview: a file changed on disk (a `git pull`, a new
+    // export under the same name) is read again, and a bad answer is not
+    // served again for an hour.
     // `i`: a single object of the file, in its own frame (Prepare view).
     if let Some(index) = query_param(uri, "i").and_then(|s| s.parse::<usize>().ok()) {
         // `c`: one piece of it, once split.
@@ -1755,7 +1987,7 @@ fn handle_mesh(uri: &str) -> Response<Vec<u8>> {
             Ok(m) => Response::builder()
                 .status(200)
                 .header("Content-Type", "application/octet-stream")
-                .header("Cache-Control", "public, max-age=3600")
+                .header("Cache-Control", "no-store")
                 .header("Access-Control-Allow-Origin", "*")
                 .body(mesh::encode(&m))
                 .unwrap(),
@@ -1780,7 +2012,7 @@ fn handle_mesh(uri: &str) -> Response<Vec<u8>> {
         Ok(m) => Response::builder()
             .status(200)
             .header("Content-Type", "application/octet-stream")
-            .header("Cache-Control", "public, max-age=3600")
+            .header("Cache-Control", "no-store")
             .header("Access-Control-Allow-Origin", "*")
             .body(mesh::encode(&m))
             .unwrap(),
@@ -1837,18 +2069,47 @@ fn handle_thumb(uri: &str) -> Response<Vec<u8>> {
     }
 }
 
+// ---------------------------------------------------------------- analytics
+
+/// The anonymous usage count: whether this build can send, the choice,
+/// and whether the notice was answered (analytics.rs).
+#[tauri::command]
+fn analytics_status() -> analytics::Status {
+    analytics::status()
+}
+
+/// Development builds only: `SNAP_PREVIEW_NOTICES=1` shows the first-launch
+/// notice at every start with all its steps, answering nothing (to see it
+/// without a fresh profile or an Aptabase key). Always off in a release.
+#[tauri::command]
+fn notices_preview() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SNAP_PREVIEW_NOTICES").is_some_and(|v| v == "1")
+}
+
+/// The first-launch notice answered, with the switch as left.
+#[tauri::command]
+fn analytics_answer(app: tauri::AppHandle, enabled: bool) -> Result<analytics::Status, String> {
+    analytics::answer(&app, enabled).map_err(ui_err)
+}
+
+/// The switch in Settings › Application, effective at once.
+#[tauri::command]
+fn analytics_set(app: tauri::AppHandle, enabled: bool) -> Result<analytics::Status, String> {
+    analytics::set_enabled(&app, enabled).map_err(ui_err)
+}
+
 // ---------------------------------------------------------------- language
 
 /// Switches language; the native menu bar is rebuilt to follow.
 #[tauri::command]
 fn language_set(app: tauri::AppHandle, lang: String) -> Result<(), String> {
     i18n::set(&lang).map_err(ui_err)?;
+    // The floating navigation over a site is a page of its own.
+    library::nav_relabel(&app);
     #[cfg(target_os = "macos")]
     if let Ok(menu) = menu::app_menu(&app) {
         let _ = app.set_menu(menu);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
     Ok(())
 }
 
@@ -1858,10 +2119,18 @@ fn language_set(app: tauri::AppHandle, lang: String) -> Result<(), String> {
 pub fn run() {
     // First of all: carry over the data of the former "3MF Studio".
     migrate::run();
+    // Simulated printers, before anything reads the saved printers.
+    #[cfg(feature = "sim")]
+    sim::boot();
     std::thread::spawn(thumbs::prune_old);
     std::thread::spawn(slice::cleanup_stale);
 
     let builder = tauri::Builder::default();
+    // The anonymous usage count: a release build with its key only.
+    let builder = match analytics::plugin() {
+        Some(p) => builder.plugin(p),
+        None => builder,
+    };
     // Native menu bar on macOS; elsewhere, the UI keeps its shortcuts.
     #[cfg(target_os = "macos")]
     let builder = builder.menu(|app| menu::app_menu(app));
@@ -1915,6 +2184,10 @@ pub fn run() {
         })
         .on_menu_event(|app, event| menu::forward(app, event.id().as_ref()))
         .setup(|app| {
+            // This launch's count, if the notice was answered with it on.
+            analytics::start(app.handle());
+            // Snappy's events and tools reach the window through it.
+            snappy::init(app.handle());
             use tauri::Manager;
             // Background tracking of prints: end of print, queue.
             jobs::start(app.handle().clone());
@@ -1922,6 +2195,9 @@ pub fn run() {
             // receive the translation catalogs before any of its scripts run.
             if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), cfg)?.initialization_script(i18n::init_script());
+                // Settings › Developer and the simulation's badges.
+                #[cfg(feature = "sim")]
+                let builder = builder.initialization_script(sim::init_script());
                 // Linux: the system title bar when the user prefers it
                 // (titlebar.rs); the interface draws its own otherwise.
                 #[cfg(target_os = "linux")]
@@ -1929,6 +2205,10 @@ pub fn run() {
                 builder.build()?;
             }
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(feature = "sim")]
+                if sim::active() {
+                    let _ = window.set_title(&format!("{} — Simulation", window.title().unwrap_or_default()));
+                }
                 // Whole window vibrant: the CSS makes the content area opaque and leaves
                 // the sidebar translucent.
                 #[cfg(target_os = "macos")]
@@ -1959,6 +2239,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             language_set,
+            analytics_status,
+            analytics_answer,
+            analytics_set,
             titlebar::titlebar_info,
             titlebar::titlebar_system_set,
             update::app_version,
@@ -1994,7 +2277,9 @@ pub fn run() {
             plate_hull,
             plate_pieces,
             plate_orient,
+            plate_support_hint,
             plate_save,
+            plate_heights,
             plate_tower,
             mix_colors,
             print_send,
@@ -2002,6 +2287,7 @@ pub fn run() {
             pf_count,
             pf_videos,
             pf_tools,
+            pf_plate,
             share_fetch,
             share_caps,
             share_copy,
@@ -2034,6 +2320,10 @@ pub fn run() {
             lib_nav,
             cam_view_set,
             cam_view_action,
+            snappy_view_set,
+            notices_preview,
+            snappy_reply,
+            snappy_view_action,
             lib_favicon,
             lib_open,
             lib_close,
@@ -2066,6 +2356,27 @@ pub fn run() {
             ia_chat_model,
             ia_chat_running,
             ia_chat_close,
+            ia_term_screen,
+            ia_term_resize,
+            ia_term_view,
+            snappy_history,
+            snappy_send,
+            snappy_attachment,
+            snappy_memory,
+            snappy_memory_set,
+            snappy_memory_clear,
+            snappy_stop,
+            snappy_busy,
+            snappy_enabled,
+            snappy_set_enabled,
+            snappy_usage,
+            snappy_reset,
+            snappy_model,
+            snappy_set_model,
+            snappy_drawer,
+            snappy_approve,
+            snappy_waiting,
+            snappy_ui_reply,
             auth_status,
             auth_verify,
             auth_sandbox_present,
@@ -2103,7 +2414,19 @@ pub fn run() {
             printers_watch_stop,
             cache_info,
             clear_cache,
-            menu::popup_menu
+            menu::popup_menu,
+            #[cfg(feature = "sim")]
+            sim::sim_status,
+            #[cfg(feature = "sim")]
+            sim::sim_config,
+            #[cfg(feature = "sim")]
+            sim::sim_new_printer,
+            #[cfg(feature = "sim")]
+            sim::sim_set,
+            #[cfg(feature = "sim")]
+            sim::sim_fault,
+            #[cfg(feature = "sim")]
+            sim::sim_spool
         ])
         .build(tauri::generate_context!())
         .expect("error while starting the application")
@@ -2127,6 +2450,20 @@ mod tests {
         assert!(Response::builder().header("X-Error", msg).body(()).is_err(), "raw: refused by http");
         assert_eq!(header_text(msg), "line one line two  é");
         assert!(Response::builder().header("X-Error", header_text(msg)).body(()).is_ok());
+    }
+
+    /// The interface every build bundles names nothing of the simulator:
+    /// its labels come from `sim_status`, its Developer section lives in
+    /// `src-tauri/sim/ui/`, added by `sim` builds only.
+    #[test]
+    fn the_bundled_interface_has_no_simulator() {
+        let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
+        for e in walkdir::WalkDir::new(&ui).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+            let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+            for word in ["SIMULATED", "SIMULATION", "sim_status", "sim_config", "sim_set", "sim_fault", "sim_spool"] {
+                assert!(!text.contains(word), "{} names {word}", e.path().display());
+            }
+        }
     }
 
     #[test]
@@ -2162,6 +2499,19 @@ mod tests {
             assert_eq!(query_param(u, "p").as_deref(), Some(want), "{u}");
             assert!(query_param(u, "s").is_some());
         }
+    }
+
+    #[test]
+    fn an_stl_has_its_size_and_one_plate() {
+        let dir = std::env::temp_dir().join(format!("snap-meta-stl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cube.stl");
+        stl::write(&p, &stl::tests_cube()).unwrap();
+        let m = meta_of(&p.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(m.size_mm, Some([10.0, 10.0, 10.0]));
+        assert_eq!(m.plates, 1);
+        assert!(!m.has_embedded_thumb && m.title.is_none() && m.filaments.is_empty());
     }
 
     /// Shows the metadata read from real files.

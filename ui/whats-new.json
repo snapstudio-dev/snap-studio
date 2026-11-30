@@ -1,41 +1,41 @@
 {
-  "version": "0.18",
+  "version": "0.20",
   "highlights": [
     {
-      "id": "ai-source-models",
-      "en": "STL and 3MF in AI",
-      "fr": "STL et 3MF dans l’IA",
-      "de": "STL und 3MF in der KI",
-      "es": "STL y 3MF en la IA",
-      "pt-BR": "STL e 3MF na IA",
-      "it": "STL e 3MF nell’IA",
-      "ja": "AIでSTL・3MF",
-      "zh-Hans": "AI 支持 STL 和 3MF",
-      "ko": "AI에서 STL·3MF"
+      "id": "colours-by-height",
+      "en": "Colours by height",
+      "fr": "Couleurs par hauteur",
+      "de": "Farben nach Höhe",
+      "es": "Colores por altura",
+      "pt-BR": "Cores por altura",
+      "it": "Colori per altezza",
+      "ja": "高さで色替え",
+      "zh-Hans": "按高度换色",
+      "ko": "높이별 색상"
     },
     {
-      "id": "integrated-title-bar",
-      "en": "Integrated title bar",
-      "fr": "Barre de titre intégrée",
-      "de": "Integrierte Titelleiste",
-      "es": "Barra de título integrada",
-      "pt-BR": "Barra de título integrada",
-      "it": "Barra del titolo integrata",
-      "ja": "統合タイトルバー",
-      "zh-Hans": "集成标题栏",
-      "ko": "통합 제목 표시줄"
+      "id": "stl-in-files",
+      "en": "STL in Files",
+      "fr": "STL dans Fichiers",
+      "de": "STL in Dateien",
+      "es": "STL en Archivos",
+      "pt-BR": "STL em Arquivos",
+      "it": "STL in File",
+      "ja": "ファイルでSTL",
+      "zh-Hans": "文件中的 STL",
+      "ko": "파일에서 STL"
     },
     {
-      "id": "printer-multi-pick",
-      "en": "Pick several files",
-      "fr": "Plusieurs fichiers",
-      "de": "Mehrere Dateien",
-      "es": "Varios archivos",
-      "pt-BR": "Vários arquivos",
-      "it": "Più file",
-      "ja": "複数ファイルを選択",
-      "zh-Hans": "多选文件",
-      "ko": "여러 파일 선택"
+      "id": "lighter-app",
+      "en": "Lighter, smoother",
+      "fr": "Plus léger, plus fluide",
+      "de": "Leichter, flüssiger",
+      "es": "Más ligera y fluida",
+      "pt-BR": "Mais leve e fluido",
+      "it": "Più leggera e fluida",
+      "ja": "軽く、なめらかに",
+      "zh-Hans": "更轻、更流畅",
+      "ko": "더 가볍고 부드럽게"
     }
   ]
 }

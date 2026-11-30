@@ -10,6 +10,10 @@
 # Updates: packages are signed with the key from the secrets
 # TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and the
 # release carries `latest.json`, which the installed app reads.
+#
+# Anonymous usage count (docs/privacy.md): the Aptabase app key, secret
+# APTABASE_APP_KEY, is read at build time by the Build step only. Without it
+# (a fork, a local build) the app sends nothing.
 
 name: Release
 
@@ -40,10 +44,14 @@ jobs:
             exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          # The referenced slicing engine must be published.
+          # The referenced slicing engine should be published. Only a warning:
+          # the release's assets are asked of the API, since GitHub's download
+          # links sometimes answer 504 for hours.
           if [ -f src-tauri/engine.json ]; then
             for url in $(jq -r '.platforms[].url' src-tauri/engine.json); do
-              curl -sfIL -o /dev/null "$url" || { echo "::error::Engine not found: $url (scripts/engine.sh)"; exit 1; }
+              tag=$(basename "$(dirname "$url")")
+              gh release view "$tag" --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null | grep -qxF "$(basename "$url")" \
+                || echo "::warning::Engine not found among the assets of $tag: $url (scripts/engine.sh)"
             done
           fi
 
@@ -106,9 +114,31 @@ jobs:
       # key, stays possible.
       - name: Build
         working-directory: src-tauri
+        env:
+          APTABASE_APP_KEY: ${{ secrets.APTABASE_APP_KEY }}
         run: |
           npx --yes @tauri-apps/cli@^2 build ${{ matrix.args }} \
             --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+      # The printer simulator is for development builds only (Cargo feature
+      # `sim`, docs/DEVELOPMENT.md): neither its server nor its code may
+      # reach a release.
+      - name: No simulator in the release
+        working-directory: src-tauri
+        run: |
+          if cargo tree -e normal --prefix none | grep -qE '^axum v'; then
+            echo "::error::axum, the simulator's server, is among the release's dependencies"
+            exit 1
+          fi
+          bins=$(find target -type f \( -name snap-studio -o -name snap-studio.exe \) -path '*/release/*' -not -path '*/deps/*' -not -path '*/bundle/*')
+          [ -n "$bins" ] || { echo "::error::no release binary found"; exit 1; }
+          for b in $bins; do
+            if grep -aqE 'sim_status|SIMULATED' "$b"; then
+              echo "::error::$b carries the printer simulator"
+              exit 1
+            fi
+            echo "$b: no simulator"
+          done
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'

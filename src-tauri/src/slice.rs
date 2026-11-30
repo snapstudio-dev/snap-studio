@@ -273,6 +273,14 @@ pub struct Request {
     /// into sub-layers, one per head (`SMOOTH_MIX_OVERRIDES`). Absent: off.
     #[serde(default)]
     pub smooth_mix: bool,
+    /// Colour changes at a height (HueForge): the whole plate prints with
+    /// one head, switched from each height up (`heights`).
+    #[serde(default)]
+    pub height_changes: Vec<crate::heights::HeightChange>,
+    /// The layers the changes' file placed them on, checked against the
+    /// profile's.
+    #[serde(default)]
+    pub height_layers: Option<crate::heights::FileLayers>,
 }
 
 /// What printing pillars needs from the engine: no tower of its own, the
@@ -408,6 +416,55 @@ pub struct Progress {
     pub stage: Option<String>,
     /// Slicing summary, in the `preview` phase.
     pub stats: Option<crate::gcode::SliceStats>,
+    /// In the `preview` phase: the objects the engine says need supports
+    /// (sliced without them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SupportWarning>,
+}
+
+/// The engine's warning that an object needs supports: it slices anyway,
+/// supports off, and says so in its log ("It seems object X has floating
+/// regions"), the same check as Orca's.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SupportWarning {
+    /// The object's name in the 3MF: the scene item's.
+    pub object: String,
+    /// floating | cantilever | overhangs | other
+    pub reason: String,
+    /// The engine's message, in English: shown when the reason is unknown.
+    pub text: String,
+}
+
+/// The engine's support warnings in its log, one per object and reason.
+/// A slice with supports off checks each object (`is_support_necessary`)
+/// and logs, on success:
+/// `[…] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems
+/// object T.stl has floating cantilever. Please re-orient the object or
+/// enable support generation.`
+fn support_warnings(logs: &str) -> Vec<SupportWarning> {
+    const MARK: &str = "found NON_CRITICAL slicing warnings: ";
+    const START: &str = "It seems object ";
+    const REASONS: [(&str, &str); 3] =
+        [(" has floating regions", "floating"), (" has floating cantilever", "cantilever"), (" has large overhangs", "overhangs")];
+    let mut out: Vec<SupportWarning> = Vec::new();
+    for line in logs.lines() {
+        let Some(i) = line.find(MARK) else { continue };
+        let text = line[i + MARK.len()..].trim();
+        let Some(said) = text.strip_prefix(START) else { continue };
+        // The object's name may hold anything, " has " included: the known
+        // reasons are matched at the end of the sentence.
+        let said = said.split(". Please").next().unwrap_or(said).trim_end_matches('.');
+        let (object, reason) = REASONS
+            .iter()
+            .find_map(|(tail, r)| said.strip_suffix(tail).map(|o| (o, *r)))
+            .or_else(|| said.rfind(" has ").map(|k| (&said[..k], "other")))
+            .unwrap_or((said, "other"));
+        let w = SupportWarning { object: object.to_string(), reason: reason.into(), text: text.to_string() };
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
 }
 
 /// Finished slice awaiting a decision: save, send, discard.
@@ -517,7 +574,7 @@ fn output_name(source: &Path, gcode: &Path) -> String {
     let stem = source.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "piece".into());
     let mut bits = vec![stem];
     if let Ok(f) = std::fs::File::open(gcode) {
-        if let Ok(d) = crate::gcode::parse(f) {
+        if let Ok(d) = crate::gcode::parse_with(f, crate::gcode::Keep::None) {
             if let Some(t) = d.meta.filaments.first() {
                 bits.push(t.clone());
             }
@@ -695,6 +752,31 @@ pub fn start(app_handle: AppHandle, req: Request) -> Result<String> {
     Ok(id)
 }
 
+/// Writes the request's colour changes for `--load-custom-gcodes`, each on
+/// a layer of the prepared process; each head's colour is its spool's, or
+/// its virtual head's mix.
+fn write_height_changes(req: &Request, process: &Path, work: &Path) -> anyhow::Result<PathBuf> {
+    let cfg: Value = serde_json::from_slice(&std::fs::read(process)?)?;
+    let height = crate::heights::setting(&cfg, "layer_height").ok_or_else(|| anyhow!("layer_height missing from the process"))?;
+    let first = crate::heights::setting(&cfg, "initial_layer_print_height").unwrap_or(height);
+    let layers = crate::heights::Layers { first, height };
+    // A raft lifts the object by its thickness: the file's heights would
+    // land that much too low on it.
+    if crate::heights::setting(&cfg, "raft_layers").is_some() {
+        return Err(anyhow!(crate::t!("slice.heights.raft")));
+    }
+    if let Some(file) = &req.height_layers {
+        file.check(layers).map_err(|e| anyhow!(e))?;
+    }
+    let n = req.filaments.len();
+    let colors: Vec<Option<String>> =
+        (0..n).map(|i| req.colors.get(i).cloned().flatten()).chain(req.virtual_heads.iter().map(|v| v.color.clone())).collect();
+    let list = crate::heights::engine_list(&req.height_changes, layers, &colors);
+    let path = work.join("custom_gcodes.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&list)?)?;
+    Ok(path)
+}
+
 /// Full run of a slice, independent of Tauri to stay testable.
 pub fn run_job(bin: PathBuf, idx: Arc<Index>, req: Request, job_id: String, report: &(dyn Fn(Progress) + Send + Sync)) {
     {
@@ -792,6 +874,14 @@ pub fn run_job(bin: PathBuf, idx: Arc<Index>, req: Request, job_id: String, repo
         }
         let out = work.join("out");
         let _ = std::fs::create_dir_all(&out);
+        let custom = if req.height_changes.is_empty() {
+            None
+        } else {
+            match write_height_changes(&req, &prep.process, &work) {
+                Ok(p) => Some(p),
+                Err(e) => return fail(crate::util::ui_err(e)),
+            }
+        };
         let settings = format!("{};{}", prep.machine.display(), prep.process.display());
         let fils = prep.filaments.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(";");
 
@@ -823,6 +913,9 @@ pub fn run_job(bin: PathBuf, idx: Arc<Index>, req: Request, job_id: String, repo
         let pipe = progress_pipe(&work).and_then(|p| open_pipe(&p).map(|f| (p, f)));
         if let Some((p, _)) = &pipe {
             cmd.arg("--pipe").arg(p);
+        }
+        if let Some(p) = &custom {
+            cmd.arg("--load-custom-gcodes").arg(p);
         }
         let child = cmd.arg(&input).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
         let mut child = match child {
@@ -962,7 +1055,10 @@ pub fn run_job(bin: PathBuf, idx: Arc<Index>, req: Request, job_id: String, repo
 
         // The G-code stays in the working folder: it is a preview, which the user
         // will save, send to the printer or discard.
-        let stats = std::fs::File::open(first).ok().and_then(|f| crate::gcode::parse(f).ok()).map(|d| crate::gcode::stats(&d));
+        let stats = std::fs::File::open(first)
+            .ok()
+            .and_then(|f| crate::gcode::parse_with(f, crate::gcode::Keep::None).ok())
+            .map(|d| crate::gcode::stats(&d));
         report(Progress {
             id: job_id.clone(),
             phase: "slicing".into(),
@@ -989,6 +1085,7 @@ pub fn run_job(bin: PathBuf, idx: Arc<Index>, req: Request, job_id: String, repo
             elapsed_s: el(&t0),
             gcode: Some(first.to_string_lossy().to_string()),
             stats,
+            warnings: support_warnings(&logs),
             ..Default::default()
         });
     }
@@ -1305,6 +1402,53 @@ pub fn cancel(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The changes reach the engine's file with the process's layers, and
+    /// what cannot print right is refused: other layers than the file's, a
+    /// raft, no layer height.
+    #[test]
+    fn height_changes_file() {
+        use crate::heights::{ChangeKind, FileLayers, HeightChange};
+        let work = std::env::temp_dir().join(format!("snapstudio-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let process = work.join("process.json");
+        let write = |v: Value| std::fs::write(&process, serde_json::to_vec(&v).unwrap()).unwrap();
+        let req = Request {
+            filaments: vec!["a".into(), "b".into()],
+            colors: vec![Some("#000000".into()), Some("#ff0000".into())],
+            height_changes: vec![
+                HeightChange { z: 1.04, head: 0, kind: ChangeKind::Pause },
+                HeightChange { z: 0.5, head: 1, kind: ChangeKind::Auto },
+            ],
+            ..Default::default()
+        };
+
+        write(serde_json::json!({ "layer_height": "0.08", "initial_layer_print_height": "0.16", "raft_layers": "0" }));
+        let path = write_height_changes(&req, &process, &work).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["mode"], "MultiAsSingle");
+        let g = v["gcodes"].as_array().unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0]["type"].as_str(), g[0]["print_z"].as_f64(), g[0]["extruder"].as_u64()), (Some("ToolChange"), Some(0.48), Some(2)));
+        assert_eq!(g[0]["color"], "#ff0000");
+        assert_eq!((g[1]["type"].as_str(), g[1]["print_z"].as_f64(), g[1]["extruder"].as_u64()), (Some("PausePrint"), Some(1.04), Some(1)));
+
+        // The file's layers are not the profile's.
+        let other = Request { height_layers: Some(FileLayers { layer_height: Some(0.12), first_layer: Some(0.16) }), ..req.clone() };
+        assert!(write_height_changes(&other, &process, &work).is_err());
+        let same = Request { height_layers: Some(FileLayers { layer_height: Some(0.08), first_layer: Some(0.16) }), ..req.clone() };
+        assert!(write_height_changes(&same, &process, &work).is_ok());
+
+        // A raft lifts the object: refused.
+        write(serde_json::json!({ "layer_height": "0.08", "initial_layer_print_height": "0.16", "raft_layers": "2" }));
+        assert_eq!(write_height_changes(&req, &process, &work).unwrap_err().to_string(), crate::t!("slice.heights.raft"));
+
+        // No layer height: refused.
+        write(serde_json::json!({ "initial_layer_print_height": "0.16" }));
+        assert!(write_height_changes(&req, &process, &work).is_err());
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
 
     #[test]
     fn engine_is_found() {
@@ -2068,6 +2212,171 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// The plate a print was sliced for is in its G-code (`curr_bed_type`,
+    /// the settings block), as the start sheet reads it for a file with no
+    /// slice record (`gcode::bed_type`, `SliceStats::bed_type`).
+    /// `SNAPSTUDIO_ENGINE=… cargo test --lib engine_writes_the_plate -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn engine_writes_the_plate() {
+        let app = engine().expect("SNAPSTUDIO_ENGINE: engine to try out");
+        let machine = "Snapmaker U1 (0.4 nozzle)".to_string();
+        let l = lists(Some(&machine)).expect("profiles");
+        let process = l.processes.iter().find(|p| p.name.starts_with("0.20mm Standard")).unwrap_or(&l.processes[0]).name.clone();
+        let pla = l.filaments.iter().find(|f| f.name.contains("PLA")).expect("PLA").name.clone();
+        let tmp = std::env::temp_dir().join("snapstudio-engine-plate");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        #[rustfmt::skip]
+        let p = [[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.], [0., 0., 10.], [20., 0., 10.], [20., 20., 10.], [0., 20., 10.]];
+        #[rustfmt::skip]
+        let f = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        let tris: Vec<crate::mesh::Tri> =
+            f.iter().map(|t| crate::mesh::Tri { v: [p[t[0]], p[t[1]], p[t[2]]], c: [120, 120, 120] }).collect();
+        let src = tmp.join("box.3mf");
+        crate::write3mf::write_scene(
+            &src,
+            &[crate::write3mf::SceneObject { name: "box".into(), tris, transform: crate::mesh::Mat::IDENTITY, extruder: None }],
+        )
+        .unwrap();
+        for plate in ["High Temp Plate", "Textured PEI Plate"] {
+            let seen: Arc<Mutex<Vec<Progress>>> = Default::default();
+            let sink = seen.clone();
+            let mut overrides = Map::new();
+            overrides.insert("curr_bed_type".into(), Value::String(plate.into()));
+            run_job(
+                binary(&app).unwrap(),
+                index_for(&app).unwrap(),
+                Request {
+                    machine: machine.clone(),
+                    process: process.clone(),
+                    filaments: vec![pla.clone()],
+                    scene: vec![crate::plate::SceneItem {
+                        path: src.to_string_lossy().to_string(),
+                        item: 0,
+                        name: "box".into(),
+                        pos: [135.0, 135.0],
+                        rot: [0.0; 3],
+                        scale: [1.0; 3],
+                        extruder_map: vec![0],
+                        piece: None,
+                    }],
+                    overrides,
+                    name: Some("plate".into()),
+                    ..Default::default()
+                },
+                "plate".into(),
+                &move |p| sink.lock().unwrap().push(p),
+            );
+            let got = seen.lock().unwrap();
+            let last = got.last().unwrap();
+            assert_eq!(last.phase, "preview", "slicing failed: {:?}", last.message);
+            let gcode = std::fs::read_to_string(last.gcode.clone().unwrap()).unwrap();
+            println!("{plate}: {:?}", gcode.lines().find(|l| l.contains("curr_bed_type")));
+            assert_eq!(last.stats.as_ref().and_then(|s| s.bed_type.as_deref()), Some(plate));
+            // From the file's end alone, as for a file on the printer.
+            let tail = &gcode[gcode.len().saturating_sub(256 * 1024)..];
+            assert_eq!(crate::gcode::bed_type(tail).as_deref(), Some(plate));
+            discard("plate");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The engine's support check, supports off, on the plan's four models
+    /// (docs/plans/support-needed-hint.md): its warnings reach the preview,
+    /// and the mesh hint (`support_hint.rs`) agrees with it.
+    /// `SNAPSTUDIO_ENGINE=… cargo test --lib engine_support_warnings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn engine_support_warnings() {
+        let app = engine().expect("SNAPSTUDIO_ENGINE: engine to try out");
+        let machine = "Snapmaker U1 (0.4 nozzle)".to_string();
+        let l = lists(Some(&machine)).expect("profiles");
+        let process = l.processes.iter().find(|p| p.name.starts_with("0.20mm Standard")).unwrap_or(&l.processes[0]).name.clone();
+        let pla = l.filaments.iter().find(|f| f.name.contains("PLA")).expect("PLA").name.clone();
+        use crate::mesh::Tri;
+        let tmp = std::env::temp_dir().join("snapstudio-engine-supports");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bx = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| -> Vec<Tri> {
+            #[rustfmt::skip]
+            let p = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+            #[rustfmt::skip]
+            let f = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                     [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+            f.iter().map(|t| Tri { v: [p[t[0]], p[t[1]], p[t[2]]], c: [120, 120, 120] }).collect()
+        };
+        let models: Vec<(&str, Vec<Tri>, Option<&str>)> = vec![
+            ("cube", bx(0.0, 0.0, 0.0, 20.0, 20.0, 20.0), None),
+            ("T", [bx(20.0, 0.0, 0.0, 30.0, 10.0, 12.0), bx(0.0, 0.0, 10.0, 50.0, 10.0, 15.0)].concat(), Some("cantilever")),
+            (
+                "pendant",
+                [bx(20.0, 0.0, 0.0, 30.0, 10.0, 20.0), bx(20.0, 0.0, 20.0, 50.0, 10.0, 25.0), bx(42.0, 0.0, 10.0, 50.0, 10.0, 21.0)]
+                    .concat(),
+                Some("floating"),
+            ),
+            (
+                "bridge",
+                [bx(0.0, 0.0, 0.0, 10.0, 10.0, 20.0), bx(40.0, 0.0, 0.0, 50.0, 10.0, 20.0), bx(0.0, 0.0, 20.0, 50.0, 10.0, 25.0)].concat(),
+                None,
+            ),
+        ];
+        let mut scene = Vec::new();
+        for (i, (name, tris, _)) in models.iter().enumerate() {
+            let src = tmp.join(format!("{name}.3mf"));
+            crate::write3mf::write_scene(
+                &src,
+                &[crate::write3mf::SceneObject {
+                    name: (*name).into(),
+                    tris: tris.clone(),
+                    transform: crate::mesh::Mat::IDENTITY,
+                    extruder: None,
+                }],
+            )
+            .unwrap();
+            scene.push(crate::plate::SceneItem {
+                path: src.to_string_lossy().to_string(),
+                item: 0,
+                name: (*name).into(),
+                pos: [50.0 + 60.0 * (i % 3) as f32, 60.0 + 80.0 * (i / 3) as f32],
+                rot: [0.0; 3],
+                scale: [1.0; 3],
+                extruder_map: vec![0],
+                piece: None,
+            });
+        }
+        let seen: Arc<Mutex<Vec<Progress>>> = Default::default();
+        let sink = seen.clone();
+        run_job(
+            binary(&app).unwrap(),
+            index_for(&app).unwrap(),
+            Request {
+                machine,
+                process,
+                filaments: vec![pla],
+                scene,
+                simple: Some(Simple { supports: Some(false), ..Default::default() }),
+                name: Some("supports".into()),
+                ..Default::default()
+            },
+            "supports".into(),
+            &move |p| sink.lock().unwrap().push(p),
+        );
+        let got = seen.lock().unwrap();
+        let last = got.last().unwrap();
+        assert_eq!(last.phase, "preview", "slicing failed: {:?}", last.message);
+        println!("engine: {:?}", last.warnings);
+        for (name, tris, want) in &models {
+            let said = last.warnings.iter().find(|w| w.object == *name).map(|w| w.reason.as_str());
+            let hint = crate::support_hint::analyse(tris, support_threshold(None));
+            println!("{name}: engine {said:?}, hint {:?} {:?}", hint.verdict, hint.reason);
+            assert_eq!(said, *want, "{name}: the engine");
+            assert_eq!(hint.reason, *want, "{name}: the hint");
+        }
+        discard("supports");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// The prime tower lands where Prepare put it: a two-head plate sliced
     /// with `wipe_tower_x` / `wipe_tower_y` (front-left corner, one per
     /// plate) and `wipe_tower_rotation_angle`, the tower read back from the
@@ -2472,6 +2781,103 @@ mod tests {
         assert!(seq.chunks(3).take(seq.len() / 3).all(|c| c == [0, 0, 2]), "T0, T0, T2: {seq:?}");
         assert_eq!(last.stats.unwrap().tools, vec![0, 2], "only physical tools");
         discard("mix");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Colour changes at a height through the app's path: a 10 mm cube on
+    /// head 0, head 1 from 3 mm, a pause then head 0 again from 6 mm. In the
+    /// G-code, the layers up to 3 mm print with T0, then T1, then T0 from
+    /// the 6 mm layer, which starts with `;PAUSE_PRINT`.
+    /// `SNAPSTUDIO_ENGINE=… cargo test --lib engine_height_changes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn engine_height_changes() {
+        use crate::heights::{ChangeKind, HeightChange};
+        let app = engine().expect("SNAPSTUDIO_ENGINE: engine to try out");
+        let machine = "Snapmaker U1 (0.4 nozzle)".to_string();
+        let l = lists(Some(&machine)).expect("profiles");
+        let process = l.processes.iter().find(|p| p.name.starts_with("0.20mm")).expect("a 0.20 mm profile").name.clone();
+        let pla = l.filaments.iter().find(|f| f.name.contains("PLA")).expect("PLA").name.clone();
+        use crate::mesh::{Mat, Tri};
+        let tmp = std::env::temp_dir().join("snapstudio-engine-heights");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        #[rustfmt::skip]
+        let p = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]];
+        #[rustfmt::skip]
+        let f = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        let tris: Vec<Tri> = f.iter().map(|t| Tri { v: [p[t[0]], p[t[1]], p[t[2]]], c: [120, 120, 120] }).collect();
+        let src = tmp.join("cube.3mf");
+        crate::write3mf::write_scene(
+            &src,
+            &[crate::write3mf::SceneObject { name: "c".into(), tris, transform: Mat::IDENTITY, extruder: None }],
+        )
+        .unwrap();
+        let mut overrides = Map::new();
+        overrides.insert("enable_prime_tower".into(), Value::String("0".into()));
+        let seen: Arc<Mutex<Vec<Progress>>> = Default::default();
+        let sink = seen.clone();
+        run_job(
+            binary(&app).unwrap(),
+            index_for(&app).unwrap(),
+            Request {
+                machine,
+                process,
+                filaments: vec![pla; 4],
+                colors: vec![Some("#ffffff".into()), Some("#202020".into()), None, None],
+                scene: vec![crate::plate::SceneItem {
+                    path: src.to_string_lossy().to_string(),
+                    item: 0,
+                    name: "c".into(),
+                    pos: [135.0, 135.0],
+                    rot: [0.0; 3],
+                    scale: [1.0; 3],
+                    extruder_map: vec![0],
+                    piece: None,
+                }],
+                height_changes: vec![
+                    // A pause keeps the head: it carries the one in force.
+                    HeightChange { z: 6.03, head: 1, kind: ChangeKind::Pause },
+                    HeightChange { z: 3.0, head: 1, kind: ChangeKind::Auto },
+                ],
+                height_layers: Some(crate::heights::FileLayers { layer_height: Some(0.2), first_layer: None }),
+                overrides,
+                name: Some("heights".into()),
+                ..Default::default()
+            },
+            "heights".into(),
+            &move |p| sink.lock().unwrap().push(p),
+        );
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.phase, "preview", "slicing failed: {:?}", last.message);
+        let gcode = std::fs::read_to_string(last.gcode.clone().unwrap()).unwrap();
+        // The tool printing each layer's features, by the layer's `;Z:`.
+        let (mut tool, mut z, mut paused) = (None::<u8>, None::<f32>, Vec::new());
+        let mut per_z = Vec::<(f32, u8)>::new();
+        for l in gcode.lines() {
+            if let Some(v) = l.strip_prefix(";Z:") {
+                z = v.trim().parse().ok();
+            } else if l.starts_with(";PAUSE_PRINT") {
+                paused.push(z.unwrap());
+            } else if let Some(t) = l.strip_prefix('T').and_then(|t| t.trim().parse::<u8>().ok()) {
+                tool = Some(t);
+            } else if l.starts_with(";TYPE:") {
+                if let (Some(z), Some(t)) = (z, tool) {
+                    if per_z.last().map(|p| p.0) != Some(z) {
+                        per_z.push((z, t));
+                    }
+                }
+            }
+        }
+        println!("pauses at {paused:?}; tools by layer: {per_z:?}");
+        assert!(per_z.len() >= 45, "a 10 mm cube at 0.2 mm: {} layers", per_z.len());
+        for (z, t) in &per_z {
+            // T0, then T1 from 3 mm to the top: the pause changes nothing.
+            let want = if *z < 2.99 { 0 } else { 1 };
+            assert_eq!(*t, want, "layer at {z} mm");
+        }
+        assert!(paused.len() == 1 && (paused[0] - 6.0).abs() < 0.01, "one pause, at 6 mm: {paused:?}");
+        discard("heights");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3018,6 +3424,28 @@ mod tests {
         // A tower on a part: said in words, not "plate 1: found slicing result conflict!".
         let raw = "[2026-10-25 20:51:02.1] [0x1] [error]   plate 1: found slicing result conflict!\nrun found error, exit";
         assert_eq!(engine_error(raw), crate::t!("err.slice_conflict"));
+    }
+
+    /// The engine's lines, as its 2.4.0 build logs them with supports off.
+    #[test]
+    fn support_warnings_are_read_from_the_log() {
+        let logs = "[2026-11-04 10:00:00.1] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems object T.stl has floating cantilever. Please re-orient the object or enable support generation.\n\
+                    \n\
+                    [2026-11-04 10:00:00.2] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems object pendant.stl has floating regions. Please re-orient the object or enable support generation.\n\
+                    [2026-11-04 10:00:00.3] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems object T.stl has floating cantilever. Please re-orient the object or enable support generation.\n\
+                    [2026-11-04 10:00:00.4] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems object Cat has a tail has wobbly bits. Please re-orient the object or enable support generation.\n\
+                    [2026-11-04 10:00:00.5] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: Detected print speed exceeds max speed.\n\
+                    [2026-11-04 10:00:00.6] [0x1] [warning] plate 1: found slicing warnings: It seems object X has floating regions., no_check=0";
+        let w = support_warnings(logs);
+        let got: Vec<(&str, &str)> = w.iter().map(|w| (w.object.as_str(), w.reason.as_str())).collect();
+        // Once per object and reason; an unknown reason kept with its text;
+        // other warnings ignored.
+        assert_eq!(got, vec![("T.stl", "cantilever"), ("pendant.stl", "floating"), ("Cat has a tail", "other")]);
+        assert!(w[2].text.starts_with("It seems object Cat has a tail has wobbly bits."));
+        // A name holding " has " keeps it.
+        let w = support_warnings("[x] [0x1] [warning] plate 1: found NON_CRITICAL slicing warnings: It seems object Bob has a hat has large overhangs. Please re-orient the object or enable support generation.");
+        assert_eq!((w[0].object.as_str(), w[0].reason.as_str()), ("Bob has a hat", "overhangs"));
+        assert!(support_warnings("").is_empty());
     }
 
     #[test]

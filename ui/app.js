@@ -173,6 +173,11 @@ function menuUnder(el, items) {
 /* Each view declares its title and subtitle; only the visible view shows
    them. Its controls live in a .tb-actions[data-for] slot. */
 const TB = {};
+/* Simulated printers, in a development build running them: the badge's
+   label comes with the list (window.SIM, set by that build), none in here. */
+const simOf = (id) => !!window.SIM?.on && !!window.SIM.printers?.includes(id);
+const simBadge = (id) => (simOf(id) ? `<span class="sim-badge">${esc(window.SIM.label)}</span>` : "");
+
 function tbSet(view, title, sub = "") {
   TB[view] = { title, sub };
   if ((window.currentView || "files") === view) tbRender();
@@ -532,7 +537,7 @@ function makeCard(f) {
   meta.className = "meta";
   const name = document.createElement("div");
   name.className = "name";
-  name.textContent = f.name.replace(/\.3mf$/i, "");
+  name.textContent = f.name.replace(/\.(3mf|stl)$/i, "");
   name.title = f.name;
   const sub = document.createElement("div");
   sub.className = "sub";
@@ -553,7 +558,7 @@ function makeRow(f) {
   const nameWrap = document.createElement("div");
   const n = document.createElement("div");
   n.className = "rname";
-  n.textContent = f.name.replace(/\.3mf$/i, "");
+  n.textContent = f.name.replace(/\.(3mf|stl)$/i, "");
   const s = document.createElement("div");
   s.className = "rsub";
   nameWrap.append(n, s);
@@ -608,6 +613,16 @@ function addBadges(card, f) {
     b.textContent = "G-code";
     b.title = tr("files.gcode_badge");
     card.querySelector(".thumb").appendChild(b);
+    return;
+  }
+  if (f.kind === "stl") {
+    // A mesh only: tells it from a 3MF of the same name.
+    const b = document.createElement("div");
+    b.className = "badge stl";
+    b.textContent = "STL";
+    b.title = tr("files.stl_badge");
+    card.querySelector(".thumb").appendChild(b);
+    // Always a render, never several plates: the other badges say nothing.
     return;
   }
   if (!m) return;
@@ -749,13 +764,20 @@ async function updateDetails() {
     if (![...state.sel][0] || [...state.sel][0] !== path) return;
   }
   const m = state.meta.get(path) || {};
-  $("det-sub").textContent = [m.title, m.designer && tr("files.by", { name: m.designer })].filter(Boolean).join(" — ");
-  const rendered = state.pref === 3 || (state.pref !== 2 && !m.has_embedded_thumb);
+  // An STL has no unit: a size far from millimeters is worth a word.
+  const oddUnit = f.kind === "stl" && m.size_mm && attachOddScale(m.size_mm);
+  $("det-sub").textContent = oddUnit
+    ? tr("files.unit_hint", { size: chatModelDims(m) })
+    : [m.title, m.designer && tr("files.by", { name: m.designer })].filter(Boolean).join(" — ");
+  $("det-sub").classList.toggle("warn", !!oddUnit);
+  // An STL never has an embedded image: its preview is always a render.
+  const rendered = f.kind === "stl" || state.pref === 3 || (state.pref !== 2 && !m.has_embedded_thumb);
   $("det-badge").textContent = rendered ? tr("files.render_badge") : "";
   $("det-badge").style.display = rendered ? "" : "none";
 
   const rows = [];
   const add = (k, v) => v && rows.push([k, v]);
+  if (f.kind === "stl") add(tr("files.info.format"), tr("files.info.format.stl"));
   add(tr("files.col.size"), fmtSize(f.size));
   add(tr("files.col.date"), fmtDate(f.modified));
   if (f.rel) add(tr("files.info.subfolder"), f.rel);
@@ -797,6 +819,72 @@ async function updateDetails() {
 
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* An ⓘ (or a mark) with `data-help`: its text in a bubble on click, Enter
+   or Space, rather than a tooltip that waits under the pointer. One at a
+   time; a second click, a click elsewhere, Escape, a scroll or a resize
+   close it, and so does its mark redrawn away (a list repainted under it).
+   Not data-tip: Control's buttons already use it for their title. */
+const TIP = { el: null, anchor: null };
+// The mark gone from the page: the bubble goes with it.
+const TIP_WATCH = new MutationObserver(() => TIP.anchor && !TIP.anchor.isConnected && tipClose());
+function tipClose() {
+  TIP_WATCH.disconnect();
+  TIP.el?.remove();
+  TIP.anchor?.setAttribute("aria-expanded", "false");
+  TIP.el = TIP.anchor = null;
+}
+function tipOpen(a) {
+  tipClose();
+  TIP_WATCH.observe(document.body, { childList: true, subtree: true });
+  const el = document.createElement("div");
+  el.className = "tip-pop";
+  el.setAttribute("role", "tooltip");
+  el.textContent = a.dataset.help;
+  document.body.append(el);
+  // Under its anchor, centred on it, kept in the window; above when the
+  // window ends first.
+  const r = a.getBoundingClientRect();
+  const m = 8, w = el.offsetWidth, h = el.offsetHeight;
+  el.style.left = `${Math.max(m, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - m))}px`;
+  el.style.top = `${r.bottom + 6 + h <= innerHeight - m ? r.bottom + 6 : Math.max(m, r.top - 6 - h)}px`;
+  a.setAttribute("aria-expanded", "true");
+  Object.assign(TIP, { el, anchor: a });
+}
+// Captured: the click opens the bubble and goes no further (a row under it
+// is not selected); any other click closes it and carries on.
+document.addEventListener(
+  "click",
+  (e) => {
+    const a = e.target.closest?.("[data-help]");
+    if (a) {
+      e.preventDefault();
+      e.stopPropagation();
+      return a === TIP.anchor ? tipClose() : tipOpen(a);
+    }
+    if (TIP.el && !TIP.el.contains(e.target)) tipClose();
+  },
+  true,
+);
+document.addEventListener(
+  "keydown",
+  (e) => {
+    const a = e.target.closest?.("[data-help]");
+    if (a && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      e.stopPropagation();
+      return a === TIP.anchor ? tipClose() : tipOpen(a);
+    }
+    // Escape closes the bubble only, not the sheet under it.
+    if (e.key === "Escape" && TIP.el) {
+      e.stopPropagation();
+      tipClose();
+    }
+  },
+  true,
+);
+addEventListener("scroll", (e) => TIP.el && !TIP.el.contains(e.target) && tipClose(), true);
+addEventListener("resize", tipClose);
 
 async function analyzeSelected() {
   const path = [...state.sel][0];
@@ -1016,7 +1104,19 @@ onMenu("order", (o) => { state.asc = o === "asc"; save(); applyView(); syncHead(
 $("btn-add").addEventListener("click", pickFolder);
 onMenu("nav", (v) => switchView(v));
 onMenu("view", (v) => { switchView("files"); setView(v); });
+/* The Edit menu's undo / redo (macOS): typing in a field undoes itself,
+   as the system's entry did; elsewhere Prepare's plate takes it. A
+   Library site holding the keyboard gets it from Rust (menu.rs forward). */
+function editHistory(what) {
+  if (!document.hasFocus()) return;
+  // A list has no typing to undo: the plate's, as a slider.
+  const el = document.activeElement;
+  const typing = plTyping(el) && el.tagName !== "SELECT";
+  if (!typing && typeof prMenuHistory === "function" && prMenuHistory(what === "redo")) return;
+  document.execCommand(what);
+}
 onMenu("edit", (what) => {
+  if (what === "undo" || what === "redo") return editHistory(what);
   if (what === "find" && window.currentView === "files") { $("search").focus(); $("search").select(); }
   // On macOS ⌘F is the menu's: the AI list has its own search.
   if (what === "find" && window.currentView === "ia" && !IA.open && IA.list.length) { $("ia-q").focus(); $("ia-q").select(); }
