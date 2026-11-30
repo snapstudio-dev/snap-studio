@@ -56,6 +56,20 @@ FIXES = {
         "Lower values generate more support contact surfaces.": "Plus la valeur est basse, plus les supports ont de surfaces de contact.",
         "Max speed": "Vitesse maximale",
         "The maximum printing speed on the prime tower excluding ramming.": "Vitesse d’impression maximale sur la tour d’amorçage, hors pilonnage.",
+        # Settings Snapmaker Orca 2.4.2 added, in the profile details.
+        "Anchor solid infill by X mm": "Ancrer le remplissage plein de X mm",
+        "This parameter grows the top/bottom/solid layers by the specified mm to anchor them into the sparse infill and support the perimeters above. Can be a %% of the width of the perimeters.": "Élargit les couches pleines (dessus, dessous, internes) de la valeur indiquée pour les ancrer dans le remplissage clairsemé et soutenir les parois au-dessus. Peut être un % de la largeur des parois.",
+        "Speed of 100% overhang wall which has 0 overlap with the lower layer.": "Vitesse des parois en surplomb à 100 %, qui ne reposent pas du tout sur la couche du dessous.",
+        "Short travel": "Déplacements courts",
+        "Acceleration used for short travel moves near external perimeters. Short travels are moves shorter than the 'Retraction minimum travel' distance.\n\nLower values (e.g., 250-500 mm/s²) reduce ringing artifacts on sharp corners without significantly impacting print time.\n\nSet to 0 to disable (uses normal travel acceleration).": "Accélération des déplacements courts près des parois extérieures, c’est-à-dire plus courts que le « Déplacement minimal pour rétraction ».\n\nUne valeur basse (250 à 500 mm/s² par exemple) réduit les vibrations (ringing) aux angles vifs sans allonger beaucoup l’impression.\n\nÀ 0, désactivé : l’accélération normale des déplacements s’applique.",
+        "Cooling slowdown logic": "Logique de ralentissement pour le refroidissement",
+        "Determines how the printer slows down when minimum layer time isn't reached.\n\n'Uniform cooling' slows down all print features equally (current default behavior).\n\n'Consistent surface' prioritizes slowing infill and internal perimeters first, preserving external perimeter speed for better surface finish on glossy filaments. This helps reduce VFA (Vertical Fine Artifacts) and maintains consistent surface shine.": "Comment l’imprimante ralentit quand le temps minimal par couche n’est pas atteint.\n\n« Refroidissement uniforme » ralentit tout de la même façon (comportement habituel).\n\n« Surface régulière » ralentit d’abord le remplissage et les parois internes, et garde la vitesse de la paroi extérieure pour une meilleure finition des filaments brillants. Cela réduit les VFA (fins artefacts verticaux) et garde un brillant régulier.",
+        "Uniform cooling": "Refroidissement uniforme",
+        "Consistent surface": "Surface régulière",
+        "Perimeter transition distance": "Distance de transition des parois",
+        "Distance in millimeters before the end of slowed perimeters where the original print speed is gradually restored. This prevents visible speed transitions at the end of perimeters.\n\nOnly applies when 'Consistent surface' cooling logic is selected.": "Distance en millimètres, avant la fin des parois ralenties, sur laquelle la vitesse d’origine revient progressivement. Évite une transition de vitesse visible en fin de paroi.\n\nNe s’applique qu’avec la logique « Surface régulière ».",
+        "Overhang threshold for participating cooling": "Seuil de surplomb pris en compte pour le refroidissement",
+        "Decide which overhang part join the cooling function to slow down the speed. Expressed as percentage which indicates how much width of the line is without support from the lower layer. 100% means forcing cooling for all outer wall no matter how much overhang degree.": "Quelles parties en surplomb sont ralenties par le refroidissement, en pourcentage de la largeur de ligne sans appui sur la couche du dessous. 100 % force le refroidissement de toute la paroi extérieure, quel que soit le surplomb.",
     },
 }
 
@@ -163,7 +177,8 @@ def load_defs(path, tr):
 
 # Developer-mode settings (`comDevelop`) kept out of the tabs: the prime
 # tower's interface options, and the adhesiveness category Snap Studio sets
-# itself from the material (spoolcheck.js). Only those 2.4.1 added: the
+# itself from the material (spoolcheck.js), and 2.4.2's overlap carving.
+# Only those 2.4.1 and 2.4.2 added: the
 # Developer-mode settings shown before stay shown. Ignored unless Orca
 # still marks them Developer-only.
 HIDDEN = {
@@ -173,6 +188,8 @@ HIDDEN = {
     "filament_tower_interface_pre_extrusion_length",
     "filament_tower_interface_print_temp",
     "filament_adhesiveness_category",
+    # 2.4.2: overlap carving between parts of several heads.
+    "enable_overlap_area_carving",
 }
 
 

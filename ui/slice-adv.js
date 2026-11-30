@@ -4,7 +4,7 @@
    Supports, Brim, Seam and Multi-material each open a sub-panel inside the
    sheet. Every field is an Orca process key, described by
    `assets/orca-settings.<lang>.json` (label, unit, values, tooltip) and
-   checked against the shipped engine (Snapmaker Orca 2.4.1). Only values
+   checked against the shipped engine (Snapmaker Orca 2.4.2). Only values
    that differ from the chosen profile are kept, in `SL.adv`, remembered per
    machine profile, and sent to the engine as `overrides` (which win over the
    profile and the quick settings, see slice.rs). */
@@ -12,7 +12,7 @@
 const ADV = { schema: null, defaults: {}, cat: null, seq: 0 };
 SL.adv = SL.adv || {};
 
-/* Engine defaults (Snapmaker Orca 2.4.1, PrintConfig.cpp) for the keys a
+/* Engine defaults (Snapmaker Orca 2.4.2, PrintConfig.cpp) for the keys a
    profile may leave out: the engine then applies these. */
 const ADV_ENGINE_DEFAULTS = {
   seam_position: "aligned", staggered_inner_seams: "0", seam_gap: "10%",
@@ -43,7 +43,7 @@ const ADV_ENGINE_DEFAULTS = {
   detect_thin_wall: "0", only_one_wall_top: "0", only_one_wall_first_layer: "0", extra_perimeters_on_overhangs: "0",
   top_shell_layers: "4", bottom_shell_layers: "3", top_shell_thickness: "0.6", bottom_shell_thickness: "0",
   ensure_vertical_shell_thickness: "ensure_all", top_surface_pattern: "monotonicline", bottom_surface_pattern: "monotonic",
-  internal_solid_infill_pattern: "monotonic", ironing_type: "no ironing", ironing_pattern: "rectilinear", ironing_flow: "10%",
+  internal_solid_infill_pattern: "monotonicline", ironing_type: "no ironing", ironing_pattern: "rectilinear", ironing_flow: "10%",
   ironing_spacing: "0.1", ironing_speed: "20", spiral_mode: "0", fuzzy_skin: "none", fuzzy_skin_thickness: "0.2",
   fuzzy_skin_point_distance: "0.3", skirt_loops: "1", skirt_distance: "2", skirt_height: "1", draft_shield: "disabled",
   reduce_crossing_wall: "0", reduce_infill_retraction: "0",
