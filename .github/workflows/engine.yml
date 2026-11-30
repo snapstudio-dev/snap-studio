@@ -1,6 +1,6 @@
 # Bundled slicing engine: official Snapmaker Orca, slimmed down.
 #
-# Started by hand, once per Orca version (`scripts/engine.sh 2.4.0`).
+# Started by hand, once per Orca version (`scripts/engine.sh 2.4.2`).
 # For each platform: official package → allow list (engine/keep.txt)
 # → [macOS: separate architecture, ad hoc signature] → REAL test SLICE
 # → tar.zst archive. Published in the `engine-orca-<version>` release with
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       orca_version:
-        description: "Snapmaker Orca version (e.g. 2.4.0)"
+        description: "Snapmaker Orca version (e.g. 2.4.2)"
         required: true
       force:
         description: "Replace the release if it already exists"
@@ -59,7 +59,8 @@ jobs:
           - key: linux-x86_64
             os: ubuntu-24.04
             platform: linux
-            asset: Snapmaker_Orca_Linux_AppImage_Ubuntu2404_V{v}.AppImage
+            # Renamed in 2.4.2: the former name first, then the new one.
+            asset: Snapmaker_Orca_Linux_AppImage_Ubuntu2404_V{v}.AppImage Snapmaker_Orca_Linux_ubuntu_2404_V{v}.AppImage
             entry: AppRun
     runs-on: ${{ matrix.os }}
     # A stuck engine must not hold a runner for six hours.
@@ -79,9 +80,18 @@ jobs:
       - run: pip install zstandard
 
       - name: Official package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          asset="${{ matrix.asset }}"
-          asset="${asset//\{v\}/$V}"
+          # Several names, separated by spaces: the first one published.
+          names="${{ matrix.asset }}"
+          names="${names//\{v\}/$V}"
+          published=$(gh release view "v$V" --repo Snapmaker/OrcaSlicer --json assets -q '.assets[].name')
+          asset=""
+          for n in $names; do
+            if grep -qxF "$n" <<<"$published"; then asset="$n"; break; fi
+          done
+          [ -n "$asset" ] || { echo "None of these in Snapmaker Orca v$V: $names" >&2; exit 1; }
           curl -fsSL -o "pkg-$asset" "https://github.com/Snapmaker/OrcaSlicer/releases/download/v$V/$asset"
           echo "PKG=pkg-$asset" >> "$GITHUB_ENV"
           python -c "import hashlib,sys; print('sha256 of the official package:', hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "pkg-$asset"
