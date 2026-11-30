@@ -2876,7 +2876,14 @@ mod tests {
             let want = if *z < 2.99 { 0 } else { 1 };
             assert_eq!(*t, want, "layer at {z} mm");
         }
-        assert!(paused.len() == 1 && (paused[0] - 6.0).abs() < 0.01, "one pause, at 6 mm: {paused:?}");
+        // The pause asked at 6.03 mm lands on the nearest layer top: 6.00 mm
+        // after a 0.20 mm first layer, 6.05 mm after a 0.25 mm one (the
+        // profile's since Snapmaker Orca 2.4.1).
+        let nearest = per_z.iter().map(|p| p.0).min_by(|a, b| (a - 6.03).abs().total_cmp(&(b - 6.03).abs())).unwrap();
+        assert!(
+            paused.len() == 1 && (paused[0] - nearest).abs() < 0.001,
+            "one pause, on the layer nearest 6.03 mm ({nearest}): {paused:?}"
+        );
         discard("heights");
         let _ = std::fs::remove_dir_all(&tmp);
     }
