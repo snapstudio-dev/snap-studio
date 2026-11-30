@@ -279,7 +279,7 @@ pub fn of_file(path: &std::path::Path) -> FileHeights {
         return FileHeights::default();
     }
     let settings: Value = crate::model3mf::read_entry(&mut zip, "Metadata/project_settings.config")
-        .and_then(|d| serde_json::from_slice(&d).ok())
+        .and_then(|d| serde_json::from_slice(crate::util::strip_bom(&d)).ok())
         .unwrap_or(Value::Null);
     let ranges = crate::model3mf::read_entry(&mut zip, "Metadata/layer_config_ranges.xml").is_some_and(|d| has_ranges(&d));
     let plan =
