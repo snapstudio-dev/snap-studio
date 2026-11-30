@@ -224,6 +224,21 @@ pub struct PresetDto {
     /// tower honors: Prepare's tower estimate (tower-logic.js ptEstimate).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purge: Option<f64>,
+    /// System presets: the names it had before (`renamed_from`), which a
+    /// choice remembered by the app may still hold (2.4.2 renamed the U1's
+    /// 0.4 nozzle filaments: "Generic PLA" → "Generic PLA @U1 0.4 nozzle").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub renamed_from: Vec<String>,
+}
+
+/// A system preset's former names (`renamed_from`, separated by `;`); none
+/// for a user preset, whose name is the user's own.
+fn former_names(e: &Entry) -> Vec<String> {
+    if e.user {
+        return Vec::new();
+    }
+    let old = e.json.get("renamed_from").and_then(|v| v.as_str()).unwrap_or_default();
+    old.split(';').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect()
 }
 
 fn read_json(p: &Path) -> Option<Value> {
@@ -432,7 +447,15 @@ impl Index {
         let mut v: Vec<PresetDto> = self
             .selectable(Kind::Machine)
             .into_iter()
-            .map(|(n, e)| PresetDto { name: n.clone(), kind: Kind::Machine, user: e.user, ftype: None, vendor: None, purge: None })
+            .map(|(n, e)| PresetDto {
+                name: n.clone(),
+                kind: Kind::Machine,
+                user: e.user,
+                ftype: None,
+                vendor: None,
+                purge: None,
+                renamed_from: former_names(e),
+            })
             .collect();
         sort_presets(&mut v);
         v
@@ -489,7 +512,7 @@ impl Index {
                 } else {
                     (None, None, None)
                 };
-                Some(PresetDto { name: n.clone(), kind, user: e.user, ftype, vendor, purge })
+                Some(PresetDto { name: n.clone(), kind, user: e.user, ftype, vendor, purge, renamed_from: former_names(e) })
             })
             .collect();
         sort_presets(&mut v);
@@ -1156,5 +1179,35 @@ mod inheritance_tests {
         assert_eq!(idx.kind_of("0.08 Extra Fine"), Some(Kind::Process));
         let err = idx.resolve("Orphan").unwrap_err().to_string();
         assert!(err.contains("Orphan") && err.contains("Gone"), "{err}");
+    }
+
+    /// 2.4.2 renamed the U1's 0.4 nozzle filaments; the list keeps their
+    /// former names, for the choices the app remembered (heads.js).
+    #[test]
+    fn filament_lists_carry_former_names() {
+        let fil = |name: &str, extra: Value, user: bool| {
+            let mut json = serde_json::json!({"name": name, "instantiation": "true", "filament_type": ["PLA"]});
+            json.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            (name.to_string(), Entry { kind: Kind::Filament, json, user })
+        };
+        let entries = HashMap::from([
+            (
+                "U1".to_string(),
+                Entry { kind: Kind::Machine, json: serde_json::json!({"name": "U1", "instantiation": "true"}), user: false },
+            ),
+            fil(
+                "Generic PLA @U1 0.4 nozzle",
+                serde_json::json!({"renamed_from": "Generic PLA; Old PLA", "compatible_printers": ["U1"]}),
+                false,
+            ),
+            fil("My PLA", serde_json::json!({"renamed_from": "Ignored"}), true),
+        ]);
+        let idx = Index { entries, renamed: HashMap::new(), selected: Default::default() };
+        let list = idx.filaments_for("U1");
+        let former = |n: &str| list.iter().find(|p| p.name == n).map(|p| p.renamed_from.clone());
+        assert_eq!(former("Generic PLA @U1 0.4 nozzle"), Some(vec!["Generic PLA".to_string(), "Old PLA".to_string()]));
+        assert_eq!(former("My PLA"), Some(vec![]), "a user preset's name is its own");
+        let dto = serde_json::to_value(&list).unwrap();
+        assert!(dto.as_array().unwrap().iter().any(|p| p.get("renamed_from").is_none()), "left out when empty");
     }
 }

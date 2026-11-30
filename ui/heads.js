@@ -344,6 +344,13 @@ function headsLists(pid) {
       const machine = (known(mem["printer:" + pid]) && mem["printer:" + pid]) || (p && matchMachine(p, l.machines, asked));
       if (machine && machine !== asked) l = await invoke("slice_lists", { machine });
       HD.listsNow[pid] = l.filaments || [];
+      // Profiles chosen under a former name take their new one (2.4.2).
+      const e = headsEntry(pid);
+      const renamed = e.filaments.map((n) => spPresetName(l.filaments, n));
+      if (renamed.some((n, i) => n !== e.filaments[i])) {
+        e.filaments = renamed;
+        hdSave();
+      }
       HD.platesNow[pid] = l.bed_types || [];
       HD.machineNow[pid] = machine || asked || l.selected?.machine || "";
       hdEmit({ pid, what: "lists" });
@@ -358,7 +365,7 @@ function headsLists(pid) {
 
 /* Profile of a head: the one chosen, otherwise the closest to its spool. */
 function headsProfile(pid, i, list) {
-  const chosen = headsFilaments(pid)[i];
+  const chosen = spPresetName(list, headsFilaments(pid)[i]);
   if (chosen && (!list || list.some((p) => p.name === chosen))) return { name: chosen, auto: false };
   const slot = headsSlots(pid).find((s) => s.index === i);
   const auto = slot?.present && list ? bestFilament(slot, list) : null;

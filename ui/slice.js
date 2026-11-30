@@ -314,8 +314,8 @@ function renderHeads(saved, fromPrinter) {
     const auto = slot && slot.present ? bestFilament(slot, list) : null;
     // The profile set in "Heads and spools" for this printer wins.
     const pid = currentPrinter()?.id;
-    const shared = pid ? headsFilaments(pid)[i] : null;
-    const chosen = (shared && list.some((p) => p.name === shared) && shared) || (fromPrinter && auto) || saved?.[i] || prev[i] || auto || fallback;
+    const shared = pid ? spPresetName(list, headsFilaments(pid)[i]) : null;
+    const chosen = (shared && list.some((p) => p.name === shared) && shared) || (fromPrinter && auto) || spPresetName(list, saved?.[i]) || prev[i] || auto || fallback;
     // Spool card: real color as a flat fill, material, chosen preset.
     const present = slot?.present;
     const kind = present ? [slot.kind, slot.sub_type].filter(Boolean).join(" ") || "?" : slot ? tr("slice.empty") : "";

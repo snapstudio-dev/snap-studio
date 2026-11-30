@@ -162,4 +162,15 @@ a = S.spTowerAdvice({ tower: true, wall: 0, heads: [h(0, "PLA"), h(2, "PETG")] }
 assert.equal(a.state, "walled", "the outer wall in one material: said, not urged");
 assert.equal(S.spTowerAdvice({ tower: true, wall: 1, heads: [h(0, "PLA"), h(2, "PETG")] }).state, "conflict", "a wall head the plate does not use");
 
+// A profile remembered under its former name (2.4.2 renamed the U1's 0.4
+// nozzle filaments) is found under its new one.
+{
+  const list = [{ name: "Generic PLA @U1 0.4 nozzle", renamed_from: ["Generic PLA"] }, { name: "My PLA" }];
+  assert.equal(S.spPresetName(list, "Generic PLA"), "Generic PLA @U1 0.4 nozzle");
+  assert.equal(S.spPresetName(list, "My PLA"), "My PLA");
+  assert.equal(S.spPresetName(list, "Gone"), "Gone", "unknown: left as is");
+  assert.equal(S.spPresetName(list, null), null);
+  assert.equal(S.spPresetName(null, "Generic PLA"), "Generic PLA", "list not known yet");
+}
+
 console.log("spoolcheck.js OK");

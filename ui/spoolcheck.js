@@ -46,6 +46,14 @@ function spMaterialFamily(s) {
   return word;
 }
 
+/* A remembered filament profile's name as the list offers it now: itself,
+   or the profile renamed from it (`renamed_from`: Snapmaker Orca 2.4.2 made
+   "Generic PLA" "Generic PLA @U1 0.4 nozzle"). Unknown, it stays as is. */
+function spPresetName(list, name) {
+  if (!name || !list || list.some((p) => p.name === name)) return name;
+  return list.find((p) => (p.renamed_from || []).includes(name))?.name || name;
+}
+
 /* Material named in a filament profile ("Snapmaker PLA SnapSpeed @U1" →
    "PLA"), for profiles whose type is not known. */
 function spMaterialFromName(name) {
@@ -286,7 +294,7 @@ function spTowerAdvice({ heads, tower, wall = null }) {
 const spTowerWallHead = (advice) => (advice?.apart ? advice.families[0]?.heads?.[0] ?? null : null);
 
 if (typeof module !== "undefined") {
-  module.exports = { SP_COLOR_TOL, SP_CATEGORY, spCategory, spBonds, spTowerAdvice, spTowerWallHead, spMaterialFamily, spMaterialFromName, spColorDelta, spExpected, spLoaded, spReasons, spMismatches, spRemap, spSuggest, spHeadOf, spDefaults };
+  module.exports = { SP_COLOR_TOL, SP_CATEGORY, spPresetName, spCategory, spBonds, spTowerAdvice, spTowerWallHead, spMaterialFamily, spMaterialFromName, spColorDelta, spExpected, spLoaded, spReasons, spMismatches, spRemap, spSuggest, spHeadOf, spDefaults };
 }
 
 /* ------------------------------------------------------------ the sheet */
