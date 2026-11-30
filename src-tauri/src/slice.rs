@@ -2902,7 +2902,8 @@ mod tests {
         let fil = |want: &str, fallback: &str| {
             l.filaments
                 .iter()
-                .find(|f| f.name == want)
+                // 2.4.2 renamed them "… @U1 0.4 nozzle": found by their former name.
+                .find(|f| f.name == want || f.renamed_from.iter().any(|o| o == want))
                 .or_else(|| l.filaments.iter().find(|f| f.name.contains(fallback) && !f.name.contains("Support")))
                 .expect(fallback)
                 .name

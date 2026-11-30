@@ -1,10 +1,10 @@
-# Engine: Snapmaker Orca 2.4.0 → 2.4.1
+# Engine: Snapmaker Orca 2.4.0 → 2.4.1, then 2.4.2
 
 **State: implemented in draft PR #86** (steps 2–10, the review's gaps,
-and D2 to D10 decided after the review), **except step 1**: the
-`engine-orca-2.4.1` release is not published and `src-tauri/engine.json`
-still points at 2.4.0 — kameka22 runs `scripts/engine.sh 2.4.1` once #86
-is merged.
+and D2 to D10 decided after the review), **then moved to 2.4.2** (see
+[2.4.2](#242) at the end), **except step 1**: the `engine-orca-2.4.2`
+release is not published and `src-tauri/engine.json` still points at
+2.4.0 — kameka22 runs `scripts/engine.sh 2.4.2` once #86 is merged.
 
 ## Goal
 
@@ -605,3 +605,52 @@ bundled 2.4.0 for comparison.
 - **T4** (a real U1 print, block tower against pillars, `M104` tool
   changes) is left for the machine.
 
+## 2.4.2
+
+Snapmaker released
+[v2.4.2](https://github.com/Snapmaker/OrcaSlicer/releases/tag/v2.4.2)
+while #86 waited for a stable version; #86 skips straight to it. Read: the
+release notes, the `v2.4.1..v2.4.2` source (`Tab.cpp`, `PrintConfig.cpp`,
+`localization/i18n`) and the official packages' profiles of both versions.
+
+What changes for us:
+
+- **Package**: the Linux AppImage is renamed
+  `Snapmaker_Orca_Linux_ubuntu_2404_V{v}.AppImage` (was
+  `…_Linux_AppImage_Ubuntu2404_V{v}…`); `engine.yml` takes the first
+  published of both names. The profiles moved upstream to a
+  `snapmaker-profiles` submodule, but the package still ships
+  `resources/profiles/Snapmaker`: `engine/keep.txt` is unchanged. Two
+  profiles still start with a BOM: `strip_bom` stays.
+- **Renamed filaments**: the U1's 28 filament profiles for the 0.4 mm
+  nozzle now end in `@U1 0.4 nozzle` ("Generic PLA" → "Generic PLA @U1 0.4
+  nozzle"), with `renamed_from` (37 files). `presets.rs` already resolved
+  it for the engine; the profile lists now carry `renamed_from`, and Heads
+  (`headsProfile`, `headsLists`, which saves the converted names) and the
+  slice sheet (`renderHeads`) take a remembered former name for its new one
+  (`spPresetName`, `scripts/test-spoolcheck.js`) instead of falling back
+  to automatic.
+- **Profiles**: 36 profiles changed in depth (minimal purges, pressure
+  advance, `nozzle_type`), new Snapmaker filaments (PLA Starlight, Gradient,
+  Marble, Nylon, PETG, Generic PVA/PA/PA-CF for 0.6 and 0.8).
+- **Settings**: 7 new keys. Six visible ones in the catalogue
+  (`cooling_perimeter_transition_distance`, `cooling_slowdown_logic`,
+  `external_infill_margin`, `overhang_threshold_participating_cooling`,
+  `overhang_totally_speed`, `travel_short_distance_acceleration`), with
+  French texts in `gen-orca-settings.py`; `enable_overlap_area_carving` is
+  a development switch, hidden. None is added to the slice sheet.
+  `overhang_x_4_speed` labels changed ("10%"…).
+- **Defaults**: `internal_solid_infill_pattern` monotonic → monotonicline
+  (`slice-adv.js` follows); `dithering_local_z_direct_multicolor` false →
+  true, only for mixes of three filaments or more, which Snap Studio's
+  virtual heads never make (two).
+- **Fixes that matter**: the nozzle lifts before its last move to the
+  prime tower, retraction before wiping, per-object brim filament, painted
+  areas of one mix merged, mixed-layer ratios and tool changes with the
+  tower, the command line accepting a 3MF of another version.
+
+Left to run on 2.4.2 (`SNAPSTUDIO_ENGINE` on the official package): the
+engine tests listed above, `engine_height_changes` (HueForge),
+`engine_writes_the_plate`, T1 again (`engine_tower_sizes`: the new minimal
+purges may change the tower's size), and a look at the move to the tower
+at the end of a print.

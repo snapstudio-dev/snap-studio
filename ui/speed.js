@@ -44,9 +44,8 @@ const SPD_ROWS = [
 const SPD_KEYS = SPD_ROWS.flatMap((r) => r.keys);
 
 /* Engine defaults (Snapmaker Orca 2.4.2, PrintConfig.cpp; unchanged since
-   2.4.0) for the keys a
-   profile may leave out; the U1 profiles leave out inner_wall_acceleration
-   and sparse_infill_acceleration. A percentage follows another key
+   2.4.0) for the keys a profile may leave out; the U1 profiles leave out
+   inner_wall_acceleration and sparse_infill_acceleration. A percentage follows another key
    (sparse_infill_acceleration: of default_acceleration) and is left as is. */
 const SPD_ENGINE_DEFAULTS = {
   outer_wall_speed: "60", inner_wall_speed: "60", sparse_infill_speed: "100", internal_solid_infill_speed: "100",
